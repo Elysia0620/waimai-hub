@@ -1,0 +1,288 @@
+package com.waimaihub.app.webview
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+data class CapturedApiEvent(
+    val platform: String,
+    val url: String,
+    val status: Int,
+    val body: String,
+    val timestamp: Long = System.currentTimeMillis()
+)
+
+class OffscreenWebViewPool(private val context: Context) {
+
+    companion object {
+        private const val TAG = "WaimaiWebView"
+
+        // 美团直接停在 search 页避免首页触发 guideDownload 引导页
+        val HOME_URLS = mapOf(
+            "meituan" to "https://h5.waimai.meituan.com/waimai/mindex/search",
+            "eleme" to "https://h5.ele.me/",
+            "jd" to "https://daojia.jd.com/html/index.html"
+        )
+    }
+
+    private val webViews = ConcurrentHashMap<String, WebView>()
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<String>>()
+    private val _capturedEvents = MutableSharedFlow<CapturedApiEvent>(replay = 24, extraBufferCapacity = 128)
+    val capturedEvents: SharedFlow<CapturedApiEvent> = _capturedEvents
+
+    @Volatile
+    var currentLat: Double = 31.230416
+    @Volatile
+    var currentLng: Double = 121.473701
+
+    private val bridgeJs: String by lazy {
+        context.assets.open("bridge/platform-bridge.js").bufferedReader().use { it.readText() }
+    }
+
+    init {
+        WebView.setWebContentsDebuggingEnabled(true)
+        CookieManager.getInstance().setAcceptCookie(true)
+    }
+
+    fun updateLocation(lat: Double, lng: Double) {
+        currentLat = lat
+        currentLng = lng
+        val js = "window.__WAIMAI_GEO__ = { lat: $lat, lng: $lng };"
+        webViews.values.forEach { wv ->
+            wv.post { wv.evaluateJavascript(js, null) }
+        }
+    }
+
+    inner class AndroidJsBridge(private val platform: String) {
+        @JavascriptInterface
+        fun onBridgeResult(reqId: String, resultJson: String) {
+            pending.remove(reqId)?.complete(resultJson)
+        }
+
+        @JavascriptInterface
+        fun onApiCaptured(url: String, status: Int, body: String) {
+            if (body.length > 10) {
+                Log.d(TAG, "[$platform][$status][${body.length}B] ${url.take(140)}")
+                _capturedEvents.tryEmit(CapturedApiEvent(platform, url, status, body))
+            }
+        }
+    }
+
+    private fun buildStealthChromeUserAgent(rawUa: String): String {
+        // 移除 Android WebView 特征 "; wv" 和 "Version/x.x "，伪装为系统原生 Mobile Chrome
+        val cleaned = rawUa
+            .replace(Regex(";\\s*wv(?=\\))"), "")
+            .replace(Regex(";\\s*wv;"), ";")
+            .replace(Regex("\\s*Version/\\d+\\.\\d+\\s*"), " ")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        return if (cleaned.contains("Chrome/")) {
+            cleaned
+        } else {
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun getOrCreate(platform: String): WebView {
+        return webViews.getOrPut(platform) {
+            WebView(context).apply {
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    setGeolocationEnabled(true)
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    javaScriptCanOpenWindowsAutomatically = true
+                    mediaPlaybackRequiresUserGesture = false
+                    userAgentString = buildStealthChromeUserAgent(userAgentString)
+                    // 彻底抹除所有 HTTP/XHR/Fetch 请求头里的 X-Requested-With: com.waimaihub.app
+                    runCatching {
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                            WebSettingsCompat.setRequestedWithHeaderOriginAllowList(this, emptySet())
+                        }
+                    }
+                }
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                addJavascriptInterface(AndroidJsBridge(platform), "WaimaiAndroidBridge")
+                webChromeClient = object : WebChromeClient() {
+                    override fun onGeolocationPermissionsShowPrompt(
+                        origin: String?,
+                        callback: GeolocationPermissions.Callback?
+                    ) {
+                        callback?.invoke(origin, true, false)
+                    }
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val url = request?.url?.toString() ?: return false
+                        if (!url.startsWith("http://") && !url.startsWith("https://") && !url.startsWith("about:")) {
+                            Log.d(TAG, "[$platform] blocked scheme redirect: ${url.take(100)}")
+                            return true
+                        }
+                        if (platform == "meituan" && url.contains("guideDownload")) {
+                            Log.d(TAG, "[meituan] blocked guideDownload redirect")
+                            return true
+                        }
+                        return false
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        view?.evaluateJavascript(
+                            "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
+                            null
+                        )
+                        view?.evaluateJavascript(bridgeJs, null)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        view?.evaluateJavascript(
+                            "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
+                            null
+                        )
+                        view?.evaluateJavascript(bridgeJs, null)
+                        CookieManager.getInstance().flush()
+                    }
+                }
+                // 按需加载：冷启动时不主动并发请求三平台首页，避免开机白白消耗京东/美团风控配额
+            }
+        }
+    }
+
+    /**
+     * 检测指定平台 WebView 当前是否停留在风控/合规校验/滑块验证页
+     */
+    suspend fun isRiskPage(platform: String): Boolean {
+        val url = getCurrentUrl(platform).lowercase()
+        if (url.isBlank() || url == "about:blank") return false
+        return when (platform) {
+            "jd" -> url.contains("risk_handler") ||
+                url.contains("cfe.m.jd.com/privatedomain") ||
+                url.contains("captcha.jd.com") ||
+                url.contains("aq.jd.com")
+            "meituan" -> url.contains("verify.meituan.com") ||
+                (url.contains("yoda") && url.contains("verify")) ||
+                url.contains("sec_verify")
+            "eleme" -> url.contains("baxia") ||
+                url.contains("_____tmd_____") ||
+                url.contains("punish") ||
+                url.contains("sec.taobao.com")
+            else -> false
+        }
+    }
+
+    suspend fun navigate(platform: String, url: String) {
+        withContext(Dispatchers.Main) {
+            val wv = getOrCreate(platform)
+            wv.loadUrl(url)
+        }
+    }
+
+    suspend fun reload(platform: String) {
+        withContext(Dispatchers.Main) {
+            val wv = getOrCreate(platform)
+            wv.reload()
+        }
+    }
+
+    suspend fun getCurrentUrl(platform: String): String = withContext(Dispatchers.Main) {
+        getOrCreate(platform).url ?: ""
+    }
+
+    suspend fun evalJs(platform: String, js: String): String {
+        val deferred = CompletableDeferred<String>()
+        withContext(Dispatchers.Main) {
+            val wv = getOrCreate(platform)
+            wv.evaluateJavascript(bridgeJs, null)
+            wv.evaluateJavascript(js) { res ->
+                deferred.complete(res ?: "null")
+            }
+        }
+        return withTimeoutOrNull(6000L) { deferred.await() } ?: "null"
+    }
+
+    /**
+     * 先记录起始时间戳再触发导航/动作，精准等待该平台匹配指定 URL 特征的最新一次 API 响应。
+     */
+    suspend fun awaitNextApi(
+        platform: String,
+        sinceTimestamp: Long,
+        timeoutMs: Long = 9000L,
+        urlPredicate: (String) -> Boolean
+    ): CapturedApiEvent? = awaitNextApiEvent(platform, sinceTimestamp, timeoutMs) { ev ->
+        urlPredicate(ev.url)
+    }
+
+    suspend fun awaitNextApiEvent(
+        platform: String,
+        sinceTimestamp: Long,
+        timeoutMs: Long = 9000L,
+        predicate: (CapturedApiEvent) -> Boolean
+    ): CapturedApiEvent? {
+        return withTimeoutOrNull(timeoutMs) {
+            capturedEvents
+                .filter { ev ->
+                    ev.platform == platform &&
+                        ev.timestamp >= sinceTimestamp &&
+                        predicate(ev)
+                }
+                .first()
+        }
+    }
+
+    suspend fun invokeAction(
+        platform: String,
+        action: String,
+        payloadJson: String,
+        timeoutMs: Long = 12000L
+    ): String {
+        val reqId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<String>()
+        pending[reqId] = deferred
+
+        withContext(Dispatchers.Main) {
+            val wv = getOrCreate(platform)
+            val escaped = payloadJson.replace("\\", "\\\\").replace("'", "\\'")
+            wv.evaluateJavascript(
+                "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
+                null
+            )
+            wv.evaluateJavascript(bridgeJs, null)
+            wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
+        }
+
+        return withTimeout(timeoutMs) { deferred.await() }
+    }
+
+    fun destroyAll() {
+        webViews.values.forEach { it.destroy() }
+        webViews.clear()
+        pending.clear()
+    }
+}

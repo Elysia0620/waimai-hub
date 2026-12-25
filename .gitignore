@@ -1,0 +1,34 @@
+# Dependencies
+node_modules/
+
+# Runtime data & browser cookies (NEVER commit user session data)
+pc-engine/data/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Build outputs
+pc-engine/dist/
+dist-apk/
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+*.apk
+*.aab
+*.db
+*.db-journal
+
+# Environment & secrets
+.env
+.env.*
+*.keystore
+*.jks
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

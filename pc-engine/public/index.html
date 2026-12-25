@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WaimaiHub 外卖全网比价控制台</title>
+  <style>
+    :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f8fafc; --accent:#22c55e; --warn:#f59e0b; --border:#334155; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 16px; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:16px; }
+    h1 { margin:0; font-size:20px; }
+    .badge { font-size:12px; padding:4px 10px; border-radius:999px; background:#334155; color:#cbd5e1; }
+    .badge.ok { background:#14532d; color:#86efac; }
+    .badge.warn { background:#78350f; color:#fde68a; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    input { background:#0f172a; border:1px solid var(--border); color:var(--text); border-radius:10px; padding:10px 12px; flex:1; min-width:180px; }
+    button { background:#2563eb; color:#fff; border:none; border-radius:10px; padding:10px 14px; font-weight:600; cursor:pointer; }
+    button.sec { background:#334155; }
+    button.green { background:#16a34a; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; }
+    .shop-item, .dish-item { border:1px solid var(--border); border-radius:10px; padding:10px; margin-top:8px; display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    .dish-meta { font-size:12px; color:var(--muted); margin-top:4px; }
+    .quote-card { border:1px solid var(--border); border-radius:12px; padding:14px; background:#0f172a; }
+    .quote-card.best { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent) inset; }
+    .price-big { font-size:28px; font-weight:800; color:#4ade80; margin:6px 0; }
+    .line { display:flex; justify-content:space-between; font-size:13px; color:#cbd5e1; margin:4px 0; }
+    .tip { margin-top:8px; padding:8px 10px; border-radius:8px; background:#451a03; color:#fde68a; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>WaimaiHub 三平台全网比价</h1>
+      <div id="authBar" class="row"></div>
+    </header>
+
+    <div class="card">
+      <div class="row">
+        <input id="kw" placeholder="输入指定店铺名，例如：麦当劳、瑞幸、霸王茶姬..." value="麦当劳" />
+        <button id="btnSearch">三平台搜店</button>
+      </div>
+      <div id="shopList"></div>
+    </div>
+
+    <div id="menuSection" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between;">
+        <strong id="selectedShopTitle">统一菜单</strong>
+        <button id="btnCompare" class="green">全网比价（含打包/配送/红包）</button>
+      </div>
+      <div id="menuList"></div>
+    </div>
+
+    <div id="quoteSection" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>实付比价结果</strong>
+        <span id="quoteSummary" class="badge ok"></span>
+      </div>
+      <div id="quoteGrid" class="grid"></div>
+    </div>
+  </div>
+
+  <script>
+    const state = { shop: null, menu: [], cart: new Map() };
+    const $ = (id) => document.getElementById(id);
+
+    async function loadAuth() {
+      const res = await fetch('/api/auth/status').then((r) => r.json());
+      const bar = $('authBar');
+      bar.innerHTML = '';
+      if (res.mockMode) {
+        const s = document.createElement('span');
+        s.className = 'badge warn';
+        s.textContent = 'Mock 演示模式';
+        bar.appendChild(s);
+      }
+      for (const p of res.platforms) {
+        const btn = document.createElement('button');
+        btn.className = 'sec';
+        btn.textContent = `${p.platform.toUpperCase()} · ${p.loggedIn ? '已登录' : '点击登录'}`;
+        btn.onclick = async () => {
+          await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ platform: p.platform }),
+          });
+          setTimeout(loadAuth, 1500);
+        };
+        bar.appendChild(btn);
+      }
+    }
+
+    $('btnSearch').onclick = async () => {
+      const keyword = $('kw').value.trim();
+      if (!keyword) return;
+      $('shopList').innerHTML = '<div class="dish-meta">正在并发检索美团 / 饿了么 / 京东...</div>';
+      const data = await fetch('/api/shop/search', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ keyword, location: { lat: 39.984154, lng: 116.30749, address: '默认位置' } }),
+      }).then((r) => r.json());
+
+      $('shopList').innerHTML = '';
+      for (const s of data.shops) {
+        const div = document.createElement('div');
+        div.className = 'shop-item';
+        const tags = Object.keys(s.platforms).map((k) => k.toUpperCase()).join(' / ');
+        div.innerHTML = `<div><strong>${s.displayName}</strong><div class="dish-meta">已匹配 ${s.matchedCount} 平台：${tags} · 约 ${s.distanceMeters ?? '-'}m</div></div>`;
+        const btn = document.createElement('button');
+        btn.textContent = '拉取统一菜单';
+        btn.onclick = () => loadMenu(s);
+        div.appendChild(btn);
+        $('shopList').appendChild(div);
+      }
+    };
+
+    async function loadMenu(shop) {
+      state.shop = shop;
+      state.cart.clear();
+      $('menuSection').style.display = 'block';
+      $('quoteSection').style.display = 'none';
+      $('selectedShopTitle').textContent = `统一菜单 · ${shop.displayName}`;
+      $('menuList').innerHTML = '<div class="dish-meta">拉取三平台菜单并执行 SKU 对齐...</div>';
+
+      const shopIds = {};
+      for (const [k, v] of Object.entries(shop.platforms)) shopIds[k] = v.shopId;
+
+      const data = await fetch('/api/shop/menu', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ shopIds }),
+      }).then((r) => r.json());
+
+      state.menu = data.items;
+      renderMenu();
+    }
+
+    function renderMenu() {
+      $('menuList').innerHTML = '';
+      for (const item of state.menu) {
+        const qty = state.cart.get(item.unifiedId) ?? 0;
+        const div = document.createElement('div');
+        div.className = 'dish-item';
+        const confLabel = item.confidence === 'high' ? '高置信对齐' : item.confidence === 'medium' ? '中置信(可核对)' : '单平台独有';
+        div.innerHTML = `
+          <div>
+            <strong>${item.displayName}</strong>
+            <span class="badge ${item.confidence === 'high' ? 'ok' : 'warn'}">${confLabel}</span>
+            <div class="dish-meta">¥${item.minPrice} ~ ¥${item.maxPrice} · 覆盖：${item.availablePlatforms.join(', ')}${item.missingPlatforms.length ? ' · 缺：' + item.missingPlatforms.join(', ') : ''}</div>
+          </div>
+          <div class="row">
+            <button class="sec" data-op="dec">-</button>
+            <span>${qty}</span>
+            <button data-op="inc">+</button>
+          </div>
+        `;
+        div.querySelector('[data-op="dec"]').onclick = () => {
+          const next = Math.max(0, (state.cart.get(item.unifiedId) ?? 0) - 1);
+          if (next === 0) state.cart.delete(item.unifiedId); else state.cart.set(item.unifiedId, next);
+          renderMenu();
+        };
+        div.querySelector('[data-op="inc"]').onclick = () => {
+          state.cart.set(item.unifiedId, (state.cart.get(item.unifiedId) ?? 0) + 1);
+          renderMenu();
+        };
+        $('menuList').appendChild(div);
+      }
+    }
+
+    $('btnCompare').onclick = async () => {
+      if (!state.shop || state.cart.size === 0) return alert('请先选择至少 1 件商品');
+      const shopIds = {};
+      for (const [k, v] of Object.entries(state.shop.platforms)) shopIds[k] = v.shopId;
+
+      const items = [];
+      for (const [uid, quantity] of state.cart.entries()) {
+        const dish = state.menu.find((m) => m.unifiedId === uid);
+        const platformSkus = {};
+        for (const [p, pd] of Object.entries(dish.platformDishes)) {
+          platformSkus[p] = { skuId: pd.skuId, spuId: pd.spuId, name: pd.name, unitPrice: pd.price, packageFee: pd.packageFee };
+        }
+        items.push({ unifiedId: uid, displayName: dish.displayName, quantity, platformSkus });
+      }
+
+      const data = await fetch('/api/quote/compare', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ shopName: state.shop.displayName, shopIds, items }),
+      }).then((r) => r.json());
+
+      $('quoteSection').style.display = 'block';
+      $('quoteSummary').textContent = data.cheapestPlatform
+        ? `最省：${data.cheapestPlatform.toUpperCase()}（最多省 ¥${data.maxSavings} · 耗时 ${data.totalElapsedMs}ms）`
+        : '存在缺货或未登录平台';
+
+      $('quoteGrid').innerHTML = '';
+      for (const r of data.results) {
+        const card = document.createElement('div');
+        card.className = 'quote-card' + (r.platform === data.cheapestPlatform ? ' best' : '');
+        if (r.status !== 'OK' || !r.breakdown) {
+          card.innerHTML = `<strong>${r.platformName}</strong><div class="dish-meta" style="margin-top:8px;">状态：${r.status} · ${r.errorMessage ?? ''}</div>`;
+        } else {
+          const b = r.breakdown;
+          card.innerHTML = `
+            <div class="row" style="justify-content:space-between;">
+              <strong>${r.platformName}</strong>
+              ${r.platform === data.cheapestPlatform ? '<span class="badge ok">全场最低</span>' : ''}
+            </div>
+            <div class="price-big">¥${b.finalPrice.toFixed(2)}</div>
+            <div class="line"><span>商品小计</span><span>¥${b.goodsPrice.toFixed(2)}</span></div>
+            <div class="line"><span>打包费</span><span>+¥${b.packageFee.toFixed(2)}</span></div>
+            <div class="line"><span>配送费</span><span>+¥${(b.deliveryFee - b.deliveryDiscount).toFixed(2)} (原¥${b.deliveryFee})</span></div>
+            <div class="line"><span>店铺满减</span><span>-¥${b.shopDiscount.toFixed(2)}</span></div>
+            <div class="line"><span>最优红包</span><span>-¥${b.platformCouponDiscount.toFixed(2)} ${b.selectedCoupon ? '(' + b.selectedCoupon.title + ')' : ''}</span></div>
+            ${r.missingItems.length ? `<div class="tip">缺货/未匹配：${r.missingItems.join('、')}</div>` : ''}
+            ${r.thresholdTip ? `<div class="tip">${r.thresholdTip.description}</div>` : ''}
+            <div style="margin-top:10px;"><a href="${r.checkoutUrl}" target="_blank" style="color:#60a5fa;font-size:13px;">去 ${r.platformName} 下单 →</a></div>
+          `;
+        }
+        $('quoteGrid').appendChild(card);
+      }
+    };
+
+    loadAuth();
+  </script>
+</body>
+</html>
