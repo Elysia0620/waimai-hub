@@ -197,14 +197,14 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
             }
         }
 
-    // 打开平台前台浮层：若平台正处于风控/合规校验页，保持原验证页不跳走
+    // 打开平台前台浮层：若平台正处于登录/风控/合规校验页，保持原页不跳走
     val openPlatformDialog: (String) -> Unit = { p ->
         scope.launch {
-            val isRisk = runCatching { webViewPool.isRiskPage(p) }.getOrDefault(false)
+            val isBlocked = runCatching { webViewPool.isBlockedPage(p) }.getOrDefault(false)
             val cur = runCatching { webViewPool.getCurrentUrl(p) }.getOrDefault("")
             activeWebViewPlatform = p
-            if (isRisk) {
-                // 保留当前安全验证页，让用户直接完成验证
+            if (isBlocked) {
+                // 保留当前登录/安全验证页，让用户直接完成操作
             } else if (cur.isBlank() || cur == "about:blank") {
                 webViewPool.navigate(p, OffscreenWebViewPool.HOME_URLS[p] ?: "about:blank")
             } else {
@@ -250,14 +250,7 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                         searchErrors = resp.errors
                         val multiCnt = resp.shops.count { it.matchedCount >= 2 }
                         statusMsg = "找到 ${resp.shops.size} 家门店（${multiCnt}家可跨平台比价）· ${resp.elapsedMs}ms"
-                        val needVerifyPlatform = resp.platformHints.entries.firstOrNull { (_, msg) ->
-                            msg.contains("需要安全滑块验证")
-                        }?.key
-                        if (needVerifyPlatform != null) {
-                            val cn = PlatformBrands.of(needVerifyPlatform).cnName
-                            statusMsg = "其他平台结果已出；${cn}需完成一次安全验证，完成后点「完成并返回」将自动补采"
-                            openPlatformDialog(needVerifyPlatform)
-                        }
+                        // 不再自动强弹全屏平台页打断用户，直接在门店列表顶部以提醒条提示按需「去登录/去验证」
                     }
                     .onFailure {
                         statusMsg = "搜店失败：${it.message}"
@@ -307,17 +300,7 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                     }
                     val multiDishCnt = resp.items.count { it.availablePlatforms.size >= 2 }
                     statusMsg = "已加载 ${resp.items.size} 道菜（${multiDishCnt}道跨平台对齐）${if (resp.fromCache) "·缓存" else ""}"
-                    val riskPlatform = when {
-                        resp.notes.any { it.contains("京东需要安全滑块验证") } -> "jd"
-                        resp.notes.any { it.contains("美团需要安全滑块验证") } -> "meituan"
-                        resp.notes.any { it.contains("饿了么需要安全滑块验证") } -> "eleme"
-                        else -> null
-                    }
-                    if (riskPlatform != null) {
-                        val cn = PlatformBrands.of(riskPlatform).shortName
-                        statusMsg = "已加载 ${resp.items.size} 道菜；${cn}需完成安全验证，验证完点「完成并返回」将自动补拉"
-                        openPlatformDialog(riskPlatform)
-                    }
+                    // 若个别平台需登录或验证，直接在菜单顶部提示条提供「去登录/去验证」入口，不强制弹全屏遮挡菜单
                 }.onFailure {
                     statusMsg = "菜单拉取失败：${it.message}"
                 }
@@ -779,8 +762,13 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                         modifier = Modifier.weight(1f)
                                                     )
                                                     if (p in listOf("meituan", "eleme", "jd")) {
+                                                        val actionLabel = when {
+                                                            msg.contains("登录") -> "去登录"
+                                                            msg.contains("验证") -> "去验证"
+                                                            else -> "去处理"
+                                                        }
                                                         Text(
-                                                            text = "去处理",
+                                                            text = actionLabel,
                                                             style = MaterialTheme.typography.labelMedium,
                                                             fontWeight = FontWeight.Bold,
                                                             color = WaimaiColors.BrandOrange,
@@ -1234,13 +1222,14 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                         // 状态与菜单诊断轻条（折叠，不霸屏）
                         if (statusMsg.isNotBlank() || menuNotes.isNotEmpty()) {
                             item {
-                                val menuRiskPlat = when {
-                                    menuNotes.any { it.contains("京东需要安全滑块验证") } -> "jd"
-                                    menuNotes.any { it.contains("美团需要安全滑块验证") } -> "meituan"
-                                    menuNotes.any { it.contains("饿了么需要安全滑块验证") } -> "eleme"
+                                val menuActionPlat = when {
+                                    menuNotes.any { it.contains("京东尚未登录") || it.contains("京东需要安全滑块验证") } -> "jd"
+                                    menuNotes.any { it.contains("美团尚未登录") || it.contains("美团需要安全滑块验证") } -> "meituan"
+                                    menuNotes.any { it.contains("饿了么尚未登录") || it.contains("饿了么需要安全滑块验证") } -> "eleme"
                                     else -> null
                                 }
-                                val hasMenuRisk = menuRiskPlat != null
+                                val menuActionLabel = if (menuNotes.any { it.contains("尚未登录") }) "去登录" else "去验证"
+                                val hasMenuRisk = menuActionPlat != null
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1270,15 +1259,15 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f)
                                             )
-                                            if (menuRiskPlat != null) {
+                                            if (menuActionPlat != null) {
                                                 Text(
-                                                    text = "去验证",
+                                                    text = menuActionLabel,
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.Bold,
                                                     color = WaimaiColors.BrandOrange,
                                                     modifier = Modifier
                                                         .padding(start = 8.dp)
-                                                        .clickable { openPlatformDialog(menuRiskPlat) }
+                                                        .clickable { openPlatformDialog(menuActionPlat) }
                                                 )
                                             } else if (menuNotes.isNotEmpty()) {
                                                 Icon(
@@ -1415,22 +1404,26 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                 val closing = activeWebViewPlatform
                 activeWebViewPlatform = null
                 if (closing != null) {
-                    localEngine.clearPlatformRiskCooldown(closing)
                     val curShopSnapshot = selectedShop
-                    val hadMenuRisk = curShopSnapshot != null && menuNotes.any { it.contains("安全滑块验证") }
+                    val hadMenuIssue = curShopSnapshot != null && menuNotes.any {
+                        it.contains("安全滑块验证") || it.contains("尚未登录")
+                    }
                     val hadSearchHint = curShopSnapshot == null && searchHints.containsKey(closing) && keyword.isNotBlank()
                     scope.launch {
-                        val stillRisk = runCatching { webViewPool.isRiskPage(closing) }.getOrDefault(false)
-                        if (stillRisk) {
-                            statusMsg = "${PlatformBrands.of(closing).shortName}仍停留在验证页，完成后点「完成并返回」即可自动续拉"
-                        } else if (hadMenuRisk && curShopSnapshot != null && !busy) {
-                            statusMsg = "${PlatformBrands.of(closing).shortName}验证完成，正在自动补拉缺失平台菜单..."
-                            enterShop(curShopSnapshot, false)
-                        } else if (hadSearchHint && !busy) {
-                            statusMsg = "${PlatformBrands.of(closing).shortName}验证/切址完成，正在自动重新搜店..."
-                            triggerSearch(keyword)
-                        } else if (curShopSnapshot != null) {
-                            statusMsg = "已从${PlatformBrands.of(closing).shortName}返回"
+                        val stillBlocked = runCatching { webViewPool.isBlockedPage(closing) }.getOrDefault(false)
+                        if (stillBlocked) {
+                            statusMsg = "${PlatformBrands.of(closing).shortName}尚未完成登录/验证，已先保留其他平台结果"
+                        } else {
+                            localEngine.clearPlatformRiskCooldown(closing)
+                            if (hadMenuIssue && curShopSnapshot != null && !busy) {
+                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在补拉菜单..."
+                                enterShop(curShopSnapshot, false)
+                            } else if (hadSearchHint && !busy) {
+                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在重新搜店..."
+                                triggerSearch(keyword)
+                            } else if (curShopSnapshot != null) {
+                                statusMsg = "已从${PlatformBrands.of(closing).shortName}返回"
+                            }
                         }
                     }
                 }
@@ -1549,7 +1542,7 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = "已启用浏览器指纹隐身；若仍出现安全验证/切址，在此完成后点右上「完成并返回」即自动解锁",
+                                text = "在此完成账号登录、切换收货地址或安全验证后，点右上角「完成并返回」即可同步价格",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = WaimaiColors.WarnAmberDark
                             )

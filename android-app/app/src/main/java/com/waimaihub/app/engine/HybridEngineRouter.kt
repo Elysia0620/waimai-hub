@@ -194,7 +194,10 @@ class LocalWebViewEngine(
             platformHints = hints.toMap(),
             platformCandidates = byPlatform.toMap()
         )
-        if (aggregated.isNotEmpty() && hints.values.none { it.contains("验证") || it.contains("限流") || it.contains("风控") }) {
+        if (aggregated.isNotEmpty() && hints.values.none {
+                it.contains("验证") || it.contains("限流") || it.contains("风控") || it.contains("尚未登录")
+            }
+        ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
         }
         return resp
@@ -220,9 +223,12 @@ class LocalWebViewEngine(
             val fromApi = PlatformParsers.parseMeituanSearch(ev.body)
             if (fromApi.isNotEmpty()) return fromApi to null
         }
+        if (pool.isLoginPage("meituan")) {
+            return emptyList<PlatformShopCandidate>() to "美团尚未登录，点「去登录」完成后即可同步美团价格"
+        }
         if (pool.isRiskPage("meituan")) {
             markRiskCooldown("meituan")
-            return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去处理」完成验证后返回即可继续"
+            return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可继续"
         }
         val safeKw = jsEscape(keyword)
         repeat(5) { attempt ->
@@ -261,9 +267,12 @@ class LocalWebViewEngine(
             val fromMtop = PlatformParsers.parseElemeMtopSearch(ev.body)
             if (fromMtop.isNotEmpty()) return fromMtop to null
         }
+        if (pool.isLoginPage("eleme")) {
+            return emptyList<PlatformShopCandidate>() to "饿了么尚未登录，点「去登录」完成后即可同步饿了么价格"
+        }
         if (pool.isRiskPage("eleme")) {
             markRiskCooldown("eleme")
-            return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去处理」完成验证后返回即可继续"
+            return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去验证」完成验证后返回即可继续"
         }
         val safeKw = jsEscape(keyword)
         val rawDom = pool.evalJs("eleme", "window.__waimaiExtractElemeSearch('$safeKw')")
@@ -271,11 +280,17 @@ class LocalWebViewEngine(
     }
 
     private suspend fun isJdRiskPage(): Boolean = pool.isRiskPage("jd")
+    private suspend fun isJdLoginPage(): Boolean = pool.isLoginPage("jd")
 
     private suspend fun searchJd(keyword: String): Pair<List<PlatformShopCandidate>, String?> {
-        val riskHint = "京东需要安全滑块验证（京东 H5 会话临时合规校验）：请在弹出的窗口手动完成验证后点「完成并返回」，即可自动解锁并恢复采集"
+        val riskHint = "京东需要安全滑块验证，点「去验证」完成拼图后返回即可同步京东价格"
+        val loginHint = "京东尚未登录，点「去登录」登录京东账号后即可同步京东价格"
         if (isInRiskCooldown("jd")) {
-            return emptyList<PlatformShopCandidate>() to "京东处于安全校验冷却保护中（防止频繁刷新加重风控），点「去处理」完成验证后即自动解锁"
+            val coolMsg = if (isJdLoginPage()) loginHint else "京东处于安全校验冷却中，点「去验证」完成验证后即自动解锁"
+            return emptyList<PlatformShopCandidate>() to coolMsg
+        }
+        if (isJdLoginPage()) {
+            return emptyList<PlatformShopCandidate>() to loginHint
         }
         if (isJdRiskPage()) {
             markRiskCooldown("jd")
@@ -288,7 +303,7 @@ class LocalWebViewEngine(
             "?keyword=$enc&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D"
         pool.navigate("jd", searchUrl)
 
-        // 并发等待搜索响应与风控跳转，一旦跳到 risk_handler 立刻提前结束，不空等 9.5 秒
+        // 并发等待搜索响应与登录/风控跳转，一旦跳到登录页或 risk_handler 立刻提前结束，绝不空等 9.5 秒
         val ev = coroutineScope {
             val def = async {
                 pool.awaitNextApi("jd", since, 9500L) { url ->
@@ -297,9 +312,9 @@ class LocalWebViewEngine(
             }
             var waited = 0L
             while (def.isActive && waited < 9500L) {
-                delay(400L)
-                waited += 400L
-                if (isJdRiskPage()) {
+                delay(350L)
+                waited += 350L
+                if (isJdLoginPage() || isJdRiskPage()) {
                     def.cancel()
                     break
                 }
@@ -307,6 +322,9 @@ class LocalWebViewEngine(
             if (def.isCancelled) null else runCatching { def.await() }.getOrNull()
         }
 
+        if (isJdLoginPage()) {
+            return emptyList<PlatformShopCandidate>() to loginHint
+        }
         if (isJdRiskPage()) {
             markRiskCooldown("jd")
             return emptyList<PlatformShopCandidate>() to riskHint
@@ -324,12 +342,16 @@ class LocalWebViewEngine(
             json.parseToJsonElement(unwrapped).jsonObject
         }.getOrNull()
         val jdAddr = inspectObj?.get("address")?.jsonPrimitive?.contentOrNull?.trim()
+        val jdLoginRequired = inspectObj?.get("loginRequired")?.jsonPrimitive?.booleanOrNull == true
         val jdRiskBlocked = inspectObj?.get("riskBlocked")?.jsonPrimitive?.booleanOrNull == true
         val jdRiskReason = inspectObj?.get("riskReason")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
+        if (jdLoginRequired) {
+            return shops to loginHint
+        }
         if (jdRiskBlocked) {
             markRiskCooldown("jd")
-            return shops to "京东需要安全滑块验证（${jdRiskReason.ifBlank { "合规安全校验" }}）：点「去处理」完成验证后点「完成并返回」即可解锁"
+            return shops to "京东需要安全滑块验证（${jdRiskReason.ifBlank { "合规安全校验" }}）：点「去验证」完成验证后点「完成并返回」即可解锁"
         }
         if (baseHint != null && (baseHint.contains("601") || baseHint.contains("安全限流"))) {
             markRiskCooldown("jd")
@@ -522,9 +544,11 @@ class LocalWebViewEngine(
                         hitCache = true
                     } else if (cached != null) {
                         jdList = cached.previewDishes
-                        if (isInRiskCooldown("jd") || isJdRiskPage()) {
+                        if (isJdLoginPage()) {
+                            pNotes.add("京东尚未登录：点「去登录」登录后返回即可自动补拉京东菜单")
+                        } else if (isInRiskCooldown("jd") || isJdRiskPage()) {
                             markRiskCooldown("jd")
-                            pNotes.add("京东需要安全滑块验证：请在弹出的京东窗口手动拖动拼图完成验证，点「完成并返回」后点右上角刷新即可补拉京东菜单")
+                            pNotes.add("京东需要安全滑块验证：点「去验证」完成拼图后返回即可补拉京东菜单")
                         } else {
                             val fullJdMap = LinkedHashMap<String, PlatformDish>()
                             var blocked601 = false
@@ -575,9 +599,11 @@ class LocalWebViewEngine(
                                 val jdNote = "京东已汇总 ${jdList.size} 件商品（多批次与预览合并）"
                                 pNotes.add(jdNote)
                                 menuPlatformCache[cKey] = CachedPlatformMenu(jdList, listOf(jdNote), System.currentTimeMillis())
+                            } else if (isJdLoginPage()) {
+                                pNotes.add("京东尚未登录：点「去登录」登录后返回即可自动补拉京东菜单")
                             } else if (isJdRiskPage()) {
                                 markRiskCooldown("jd")
-                                pNotes.add("京东需要安全滑块验证：请在弹出的京东窗口手动拖动拼图完成验证，点「完成并返回」后点右上角刷新即可补拉京东菜单")
+                                pNotes.add("京东需要安全滑块验证：点「去验证」完成拼图后返回即可补拉京东菜单")
                             } else if (blocked601) {
                                 markRiskCooldown("jd")
                                 pNotes.add("京东菜单接口当前返回 601（限流或未到营业时段），已暂停重复请求防加重风控；京东缺失项会在比价中如实标出")
@@ -702,7 +728,7 @@ class LocalWebViewEngine(
         location: GeoLocation
     ): List<PlatformDish> {
         return runCatching {
-            if (isInRiskCooldown(platform) || (platform == "jd" && isJdRiskPage())) {
+            if (isInRiskCooldown(platform) || pool.isBlockedPage(platform)) {
                 return@runCatching emptyList()
             }
             val shops = when (platform) {
@@ -769,9 +795,9 @@ class LocalWebViewEngine(
                                 }
                             }
 
-                            // 平台处于风控验证页或冷却时跳过线上定向补查，避免反复导航加重风控
-                            if (isInRiskCooldown(p) || pool.isRiskPage(p)) {
-                                return@async Triple<PlatformDish?, Boolean, String>(null, false, "${platformCn(p)}正处于安全校验冷却中，已跳过线上补查")
+                            // 平台处于登录/风控验证页或冷却时跳过线上定向补查，避免反复导航加重风控
+                            if (isInRiskCooldown(p) || pool.isBlockedPage(p)) {
+                                return@async Triple<PlatformDish?, Boolean, String>(null, false, "${platformCn(p)}尚未登录或正处于安全校验中，已跳过线上补查")
                             }
 
                             val queryStr = buildString {

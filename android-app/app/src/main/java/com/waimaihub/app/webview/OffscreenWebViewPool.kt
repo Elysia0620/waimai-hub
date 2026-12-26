@@ -197,6 +197,29 @@ class OffscreenWebViewPool(private val context: Context) {
         }
     }
 
+    /**
+     * 检测指定平台 WebView 当前是否停留在登录/注册页（与风控滑块严格区分）
+     */
+    suspend fun isLoginPage(platform: String): Boolean {
+        val url = getCurrentUrl(platform).lowercase()
+        if (url.isBlank() || url == "about:blank") return false
+        return when (platform) {
+            "jd" -> url.contains("plogin.m.jd.com") ||
+                url.contains("passport.jd.com") ||
+                url.contains("/user/login")
+            "meituan" -> url.contains("passport.meituan.com") ||
+                url.contains("account/unitivelogin") ||
+                url.contains("/account/login")
+            "eleme" -> url.contains("login.m.taobao.com") ||
+                url.contains("login.taobao.com") ||
+                url.contains("h5.ele.me/login") ||
+                url.contains("passport.ele.me")
+            else -> false
+        }
+    }
+
+    suspend fun isBlockedPage(platform: String): Boolean = isRiskPage(platform) || isLoginPage(platform)
+
     suspend fun navigate(platform: String, url: String) {
         withContext(Dispatchers.Main) {
             val wv = getOrCreate(platform)

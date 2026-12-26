@@ -73,10 +73,32 @@
       } catch (e) {}
     };
 
+    const enrichApiUrl = (rawUrl, body) => {
+      try {
+        const u = String(rawUrl || '');
+        if (!u || !/api\.m\.jd\.com/i.test(u) || /functionId=/i.test(u) || !body) return u;
+        let bodyStr = '';
+        if (typeof body === 'string') {
+          bodyStr = body;
+        } else if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) {
+          bodyStr = body.toString();
+        } else if (typeof FormData !== 'undefined' && body instanceof FormData && body.get) {
+          const fnVal = body.get('functionId');
+          if (fnVal) bodyStr = 'functionId=' + encodeURIComponent(String(fnVal));
+        }
+        const m = bodyStr.match(/(?:^|&)functionId=([A-Za-z0-9_.-]+)/);
+        if (m && m[1]) {
+          return u + (u.includes('?') ? '&' : '?') + '__fn=' + encodeURIComponent(m[1]);
+        }
+      } catch (e) {}
+      return String(rawUrl || '');
+    };
+
     if (window.fetch) {
       const origFetch = window.fetch;
       window.fetch = function (input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+        const url = enrichApiUrl(rawUrl, init && init.body);
         return origFetch.apply(this, arguments).then((res) => {
           if (shouldCapture(url)) {
             res.clone().text().then((txt) => reportCapture(url, res.status, txt)).catch(() => {});
@@ -94,11 +116,12 @@
         this.__wm_url__ = url;
         return origOpen.apply(this, arguments);
       };
-      XHR.prototype.send = function () {
+      XHR.prototype.send = function (body) {
+        const capturedUrl = enrichApiUrl(this.__wm_url__, body);
         this.addEventListener('load', function () {
           try {
-            if (shouldCapture(this.__wm_url__)) {
-              reportCapture(this.__wm_url__, this.status, this.responseText || '');
+            if (shouldCapture(capturedUrl)) {
+              reportCapture(capturedUrl, this.status, this.responseText || '');
             }
           } catch (e) {}
         });
@@ -384,23 +407,28 @@
     }
   };
 
-  // 5. JD DOM address, risk & status check
+  // 5. JD DOM address, login, risk & status check
   window.__waimaiInspectJdPage = function () {
     try {
       const href = String(location.href || '');
       const txt = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
       const addrEl = document.querySelector('.address__text, .headerNavigation__left__address');
       const addr = addrEl ? (addrEl.innerText || '').trim() : (localStorage.getItem('first_screen_address_cache') || '');
-      const riskBlocked = /risk_handler|cfe\.m\.jd\.com\/privatedomain|captcha\.jd\.com|aq\.jd\.com/i.test(href) ||
-        /安全验证|合规校验|拖动滑块|完成拼图|向右滑动|点击验证|访问人数较多|非常火爆|请稍后再试|操作过于频繁/.test(txt);
+      const loginRequired = /plogin\.m\.jd\.com|passport\.jd\.com|\/user\/login/i.test(href) ||
+        /京东登录注册|同意协议并登录|短信验证码登录|手机快速注册/.test(txt);
+      const riskBlocked = !loginRequired && (
+        /risk_handler|cfe\.m\.jd\.com\/privatedomain|captcha\.jd\.com|aq\.jd\.com/i.test(href) ||
+        /安全验证|合规校验|拖动滑块|完成拼图|向右滑动|点击验证|访问人数较多|非常火爆|请稍后再试|操作过于频繁/.test(txt)
+      );
       let riskReason = '';
       if (/risk_handler|cfe\.m\.jd\.com\/privatedomain/i.test(href)) riskReason = '京东触发合规安全校验页';
-      else if (/安全验证|合规校验|拖动滑块|完成拼图|向右滑动/.test(txt)) riskReason = '京东触发滑块安全验证';
-      else if (/访问人数较多|非常火爆|请稍后再试|操作过于频繁/.test(txt)) riskReason = '京东接口限流提示非常火爆';
+      else if (!loginRequired && /安全验证|合规校验|拖动滑块|完成拼图|向右滑动/.test(txt)) riskReason = '京东触发滑块安全验证';
+      else if (!loginRequired && /访问人数较多|非常火爆|请稍后再试|操作过于频繁/.test(txt)) riskReason = '京东接口限流提示非常火爆';
       return JSON.stringify({
         ok: true,
         href,
         address: addr,
+        loginRequired,
         riskBlocked,
         riskReason,
         textSample: txt.slice(0, 320),
