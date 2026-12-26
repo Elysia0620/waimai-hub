@@ -173,8 +173,10 @@ class OffscreenWebViewPool(private val context: Context) {
             "jd" -> {
                 val c1 = cm.getCookie("https://hour.jd.com").orEmpty()
                 val c2 = cm.getCookie("https://m.jd.com").orEmpty()
-                val merged = "$c1; $c2"
-                merged.contains("pt_key=") || merged.contains("pt_pin=")
+                val c3 = cm.getCookie("https://daojia.jd.com").orEmpty()
+                val merged = "$c1; $c2; $c3"
+                Regex("""(?:^|;\s*)(?:pt_key|pt_pin|pwdt_id|thor|wskey|jd_pin|sfstoken)=([^;\s]+)""")
+                    .containsMatchIn(merged)
             }
             "meituan" -> {
                 val c1 = cm.getCookie("https://h5.waimai.meituan.com").orEmpty()

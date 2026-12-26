@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
+        <item>com.waimaihub.app</item>
         <item>com.sankuai.meituan</item>
         <item>com.sankuai.meituan.takeoutnew</item>
         <item>me.ele</item>
