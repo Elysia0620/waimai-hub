@@ -55,4 +55,72 @@ object AppLauncher {
         copyCartSummary(context, items, "未检测到对应客户端，已复制清单并在内嵌页打开")
         return false
     }
+
+    /**
+     * 模式 B 接力跳转官方 App 抄价（0 H5 风控）：
+     * 优先通过门店 DeepLink 直达店铺；若暂无 shopId（如搜索阶段已被风控），则直接拉起官方客户端并把店名复制到剪贴板方便一键粘贴搜店。
+     */
+    fun launchOfficialAppForRelay(
+        context: Context,
+        platform: String,
+        shopName: String,
+        deepLink: String? = null,
+        shopId: String? = null
+    ): Boolean {
+        if (shopName.isNotBlank()) {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("WaimaiHub店名", shopName))
+        }
+        val deepLinks = buildList {
+            if (!deepLink.isNullOrBlank()) add(deepLink)
+            val cleanSid = shopId?.takeIf { !it.startsWith("mt_dom_") && !it.startsWith("ele_dom_") && !it.startsWith("cmp_") }
+            if (platform == "meituan" && !cleanSid.isNullOrBlank()) {
+                add("meituanwaimai://waimai.meituan.com/menu?poi_id_str=${java.net.URLEncoder.encode(cleanSid, "UTF-8")}")
+            }
+            if (platform == "eleme" && !cleanSid.isNullOrBlank()) {
+                add("eleme://restaurant?restaurant_id=$cleanSid")
+            }
+            if (platform == "jd" && !cleanSid.isNullOrBlank()) {
+                val params = java.net.URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$cleanSid"}""", "UTF-8")
+                add("openapp.jdmobile://virtual?params=$params")
+            }
+        }
+        for (link in deepLinks) {
+            val ok = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                Toast.makeText(context, "已切到官方 App，滑看 1-2 屏后返回自动同步价格", Toast.LENGTH_LONG).show()
+                return true
+            }
+        }
+        val packages = when (platform) {
+            "meituan" -> listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan")
+            "eleme" -> listOf("me.ele", "com.taobao.taobao")
+            "jd" -> listOf("com.jingdong.app.mall", "com.jingdong.pdj")
+            else -> emptyList()
+        }
+        val pm = context.packageManager
+        for (pkg in packages) {
+            val launchIntent = pm.getLaunchIntentForPackage(pkg)
+            if (launchIntent != null) {
+                val ok = runCatching {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(launchIntent)
+                    true
+                }.getOrDefault(false)
+                if (ok) {
+                    val tip = if (shopName.isNotBlank()) "已复制「$shopName」并打开官方 App，进店滑看 1-2 屏返回即同步" else "已打开官方 App，进店滑看 1-2 屏返回即同步"
+                    Toast.makeText(context, tip, Toast.LENGTH_LONG).show()
+                    return true
+                }
+            }
+        }
+        Toast.makeText(context, "未检测到对应官方客户端，请先安装或使用内嵌验证", Toast.LENGTH_SHORT).show()
+        return false
+    }
 }

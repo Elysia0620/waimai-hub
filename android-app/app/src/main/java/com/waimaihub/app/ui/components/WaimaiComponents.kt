@@ -213,12 +213,15 @@ fun PlatformPill(
 }
 
 /**
- * 首页三平台账号健康状态胶囊条：一目了然哪家已登录、哪家待登录、哪家需验证，点即打开对应平台。
+ * 首页三平台账号健康状态 + 独立开关胶囊条：
+ * 点击主区打开对应平台登录/验证；点击右侧开关图标单独启用或暂停某平台（关闭后搜店 0 网络请求，降风控）。
  */
 @Composable
 fun PlatformAuthBar(
     authStates: Map<String, PlatformAuthState>,
+    enabledPlatforms: Set<String> = setOf("meituan", "eleme", "jd"),
     onOpenPlatform: (String) -> Unit,
+    onTogglePlatform: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -227,59 +230,88 @@ fun PlatformAuthBar(
     ) {
         listOf("meituan", "eleme", "jd").forEach { code ->
             val brand = PlatformBrands.of(code)
+            val isEnabled = code in enabledPlatforms
             val state = authStates[code] ?: PlatformAuthState.LOGGED_IN
-            val (dotColor, statusText, statusColor, bgColor, borderColor) = when (state) {
-                PlatformAuthState.LOGGED_IN -> Quintuple(
-                    WaimaiColors.DealGreen,
-                    "已登录",
-                    WaimaiColors.DealGreenDark,
-                    WaimaiColors.SurfaceCard,
+            val (dotColor, statusText, statusColor, bgColor, borderColor) = if (!isEnabled) {
+                Quintuple(
+                    WaimaiColors.TextTertiary,
+                    "已关闭",
+                    WaimaiColors.TextTertiary,
+                    WaimaiColors.SurfaceSubtle,
                     WaimaiColors.BorderHairline
                 )
-                PlatformAuthState.NEED_LOGIN -> Quintuple(
-                    WaimaiColors.TextTertiary,
-                    "去登录",
-                    WaimaiColors.TextSecondary,
-                    WaimaiColors.SurfaceCard,
-                    WaimaiColors.BorderStrong
-                )
-                PlatformAuthState.NEED_VERIFY, PlatformAuthState.COOLDOWN -> Quintuple(
-                    WaimaiColors.WarnAmber,
-                    "去验证",
-                    WaimaiColors.WarnAmber,
-                    WaimaiColors.WarnAmberSoft,
-                    WaimaiColors.WarnAmberBorder
-                )
+            } else {
+                when (state) {
+                    PlatformAuthState.LOGGED_IN -> Quintuple(
+                        WaimaiColors.DealGreen,
+                        "已登录",
+                        WaimaiColors.DealGreenDark,
+                        WaimaiColors.SurfaceCard,
+                        WaimaiColors.BorderHairline
+                    )
+                    PlatformAuthState.NEED_LOGIN -> Quintuple(
+                        WaimaiColors.TextTertiary,
+                        "去登录",
+                        WaimaiColors.TextSecondary,
+                        WaimaiColors.SurfaceCard,
+                        WaimaiColors.BorderStrong
+                    )
+                    PlatformAuthState.NEED_VERIFY, PlatformAuthState.COOLDOWN -> Quintuple(
+                        WaimaiColors.WarnAmber,
+                        "去验证",
+                        WaimaiColors.WarnAmber,
+                        WaimaiColors.WarnAmberSoft,
+                        WaimaiColors.WarnAmberBorder
+                    )
+                }
             }
 
             Surface(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
-                    .clickable { onOpenPlatform(code) },
+                    .clickable {
+                        if (!isEnabled && onTogglePlatform != null) {
+                            onTogglePlatform(code)
+                        } else {
+                            onOpenPlatform(code)
+                        }
+                    },
                 shape = RoundedCornerShape(12.dp),
                 color = bgColor,
                 border = BorderStroke(0.8.dp, borderColor)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(dotColor)
-                        )
+                        if (onTogglePlatform != null) {
+                            Icon(
+                                imageVector = if (isEnabled) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                contentDescription = if (isEnabled) "关闭${brand.cnName}" else "开启${brand.cnName}",
+                                tint = if (isEnabled) dotColor else WaimaiColors.TextTertiary,
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onTogglePlatform(code) }
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                        }
                         Text(
                             text = brand.cnName,
                             style = MaterialTheme.typography.labelLarge,
-                            color = WaimaiColors.TextPrimary,
+                            color = if (isEnabled) WaimaiColors.TextPrimary else WaimaiColors.TextTertiary,
                             maxLines = 1
                         )
                     }
@@ -1062,6 +1094,8 @@ fun VerificationBanner(
     subtitle: String,
     actionLabel: String,
     onAction: () -> Unit,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1070,38 +1104,261 @@ fun VerificationBanner(
         color = WaimaiColors.WarnAmberSoft,
         border = BorderStroke(0.9.dp, WaimaiColors.WarnAmberBorder)
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = WaimaiColors.WarnAmber,
-                modifier = Modifier.size(19.dp)
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = WaimaiColors.TextPrimary
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = WaimaiColors.WarnAmber,
+                    modifier = Modifier.size(19.dp)
                 )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = WaimaiColors.TextPrimary
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = WaimaiColors.TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (secondaryActionLabel.isNullOrBlank() || onSecondaryAction == null) {
+                    Button(
+                        onClick = onAction,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.BrandOrange),
+                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp)
+                    ) {
+                        Text(actionLabel, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            if (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onAction,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.BrandOrange),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(actionLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                    Button(
+                        onClick = onSecondaryAction,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.DealGreen),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(secondaryActionLabel, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 模式 B（官方 App 定向抄价伴侣）首页状态与已收录门店卡片：
+ * 严格白名单仅限美团 / 饿了么 / 京东官方 App，0 H5 风控，支持 Root 一键开启或系统无障碍页手动开启。
+ */
+@Composable
+fun CompanionStatusCard(
+    serviceEnabled: Boolean,
+    companionShops: List<AggregatedShop>,
+    onEnableViaRoot: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onSelectShop: (AggregatedShop) -> Unit,
+    onClearAll: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = WaimaiColors.SurfaceCard,
+        border = BorderStroke(
+            0.8.dp,
+            if (serviceEnabled) WaimaiColors.DealGreenBorder else WaimaiColors.BorderHairline
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(13.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (serviceEnabled) WaimaiColors.DealGreenSoft else WaimaiColors.SurfaceSubtle),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Storefront,
+                            contentDescription = null,
+                            tint = if (serviceEnabled) WaimaiColors.DealGreenDark else WaimaiColors.TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "官方 App 伴侣抄价（0风控）",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = WaimaiColors.TextPrimary
+                        )
+                        Text(
+                            text = if (serviceEnabled) "仅限美团/饿了么/京东官方 App 白名单监听" else "逛官方外卖 App 自动抄价，彻底绕开 H5 风控",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = WaimaiColors.TextSecondary
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(99.dp),
+                    color = if (serviceEnabled) WaimaiColors.DealGreenSoft else WaimaiColors.SurfaceSubtle
+                ) {
+                    Text(
+                        text = if (serviceEnabled) "运行中" else "未开启",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (serviceEnabled) WaimaiColors.DealGreenDark else WaimaiColors.TextSecondary,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            if (!serviceEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onEnableViaRoot,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.DealGreen),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text("Root 一键开启", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenSettings),
+                        shape = RoundedCornerShape(10.dp),
+                        color = WaimaiColors.SurfaceSubtle,
+                        border = BorderStroke(0.8.dp, WaimaiColors.BorderStrong)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("系统设置开启", style = MaterialTheme.typography.labelMedium, color = WaimaiColors.TextPrimary)
+                        }
+                    }
+                }
+            } else if (companionShops.isEmpty()) {
                 Text(
-                    text = subtitle,
+                    text = "直接打开官方美团 / 饿了么 / 京东进任意门店滑看 1-2 屏，切回这里即自动出现可比价门店。",
                     style = MaterialTheme.typography.bodySmall,
-                    color = WaimaiColors.TextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    color = WaimaiColors.TextSecondary
                 )
             }
-            Button(
-                onClick = onAction,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.BrandOrange),
-                contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp)
-            ) {
-                Text(actionLabel, style = MaterialTheme.typography.labelSmall)
+
+            if (companionShops.isNotEmpty()) {
+                HorizontalDivider(color = WaimaiColors.BorderHairline, thickness = 0.6.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "官方 App 刚收录的门店（${companionShops.size}）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = WaimaiColors.TextPrimary
+                    )
+                    Text(
+                        text = "清空",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = WaimaiColors.TextTertiary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onClearAll)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    companionShops.take(4).forEach { shop ->
+                        val dishCnt = shop.platforms.values.sumOf { it.previewDishes.size }
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .clickable { onSelectShop(shop) },
+                            shape = RoundedCornerShape(11.dp),
+                            color = WaimaiColors.BgCanvas,
+                            border = BorderStroke(0.6.dp, WaimaiColors.BorderHairline)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = shop.displayName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = WaimaiColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        listOf("meituan", "eleme", "jd").forEach { code ->
+                                            if (shop.platforms.containsKey(code)) {
+                                                PlatformPill(platformCode = code, label = PlatformBrands.of(code).cnName)
+                                            }
+                                        }
+                                        Text(
+                                            text = "已收 ${dishCnt} 道",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WaimaiColors.TextSecondary
+                                        )
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("进店比价", style = MaterialTheme.typography.labelMedium, color = WaimaiColors.DealGreenDark)
+                                    Icon(Icons.Rounded.KeyboardArrowRight, null, tint = WaimaiColors.DealGreenDark, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

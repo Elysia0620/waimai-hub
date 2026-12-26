@@ -1,0 +1,295 @@
+package com.waimaihub.app.companion
+
+import android.content.Context
+import com.waimaihub.app.engine.PlatformParsers
+import com.waimaihub.app.model.AggregatedShop
+import com.waimaihub.app.model.CouponCandidate
+import com.waimaihub.app.model.FullReductionRule
+import com.waimaihub.app.model.PlatformDish
+import com.waimaihub.app.model.PlatformShopCandidate
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+@Serializable
+data class CompanionShopSnapshot(
+    val key: String,
+    val platform: String,
+    val shopName: String,
+    val normalizedName: String,
+    val minOrderPrice: Double = 0.0,
+    val baseDeliveryFee: Double = 0.0,
+    val promoTags: List<String> = emptyList(),
+    val fullReductions: List<FullReductionRule> = emptyList(),
+    val coupons: List<CouponCandidate> = emptyList(),
+    val dishes: List<PlatformDish> = emptyList(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class ActiveRelayTarget(
+    val platform: String,
+    val shopName: String,
+    val shopId: String? = null,
+    val startedAt: Long = System.currentTimeMillis()
+)
+
+/**
+ * 模式 B（官方 App 定向抄价伴侣）本地状态与持久化仓库：
+ * 1. 只保存用户亲自在美团 / 饿了么 / 京东官方 App 浏览时采集到的门店和菜品报价（纯本地 cacheDir，不上传任何服务器）；
+ * 2. 支持被动随时同步到首页「官方 App 刚收录的门店」，以及接力回流到正在比价的当前门店中，实现 0 H5 风控补全。
+ */
+object OfficialAppCompanionStore {
+
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+    private val storeMap = ConcurrentHashMap<String, CompanionShopSnapshot>()
+    private val _snapshots = MutableStateFlow<List<CompanionShopSnapshot>>(emptyList())
+    val snapshots: StateFlow<List<CompanionShopSnapshot>> = _snapshots.asStateFlow()
+
+    private val _activeRelay = MutableStateFlow<ActiveRelayTarget?>(null)
+    val activeRelay: StateFlow<ActiveRelayTarget?> = _activeRelay.asStateFlow()
+
+    @Volatile
+    private var storageFile: File? = null
+    @Volatile
+    private var lastPersistAt: Long = 0L
+
+    private const val SNAPSHOT_TTL_MS = 2 * 60 * 60 * 1000L // 2 小时有效
+    private const val RELAY_TTL_MS = 10 * 60 * 1000L // 10 分钟接力关联窗口
+
+    fun init(context: Context) {
+        if (storageFile != null) return
+        val f = File(context.applicationContext.cacheDir, "waimai_companion_store_v1.json")
+        storageFile = f
+        if (f.exists()) {
+            runCatching {
+                val list = json.decodeFromString<List<CompanionShopSnapshot>>(f.readText(Charsets.UTF_8))
+                val now = System.currentTimeMillis()
+                list.filter { now - it.updatedAt <= SNAPSHOT_TTL_MS && it.dishes.isNotEmpty() }
+                    .forEach { storeMap[it.key] = it }
+                publish()
+            }
+        }
+    }
+
+    fun setActiveRelay(platform: String, shopName: String, shopId: String? = null) {
+        if (shopName.isBlank()) {
+            _activeRelay.value = null
+            return
+        }
+        _activeRelay.value = ActiveRelayTarget(platform = platform, shopName = shopName.trim(), shopId = shopId)
+    }
+
+    fun consumeRelayIfExpired() {
+        val cur = _activeRelay.value ?: return
+        if (System.currentTimeMillis() - cur.startedAt > RELAY_TTL_MS) {
+            _activeRelay.value = null
+        }
+    }
+
+    fun clearActiveRelay() {
+        _activeRelay.value = null
+    }
+
+    fun recordObservedPage(
+        platform: String,
+        detectedShopName: String?,
+        minOrderPrice: Double?,
+        baseDeliveryFee: Double?,
+        promoTags: List<String>,
+        fullReductions: List<FullReductionRule>,
+        coupons: List<CouponCandidate>,
+        observedDishes: List<PlatformDish>
+    ) {
+        if (observedDishes.isEmpty() && detectedShopName.isNullOrBlank()) return
+        val now = System.currentTimeMillis()
+        consumeRelayIfExpired()
+
+        // 若页面滚动中顶栏店名暂时折叠，优先回落到当前正在接力的同平台店名或 3 分钟内同平台最近一次浏览的店名
+        val relay = _activeRelay.value?.takeIf { it.platform == platform && now - it.startedAt <= RELAY_TTL_MS }
+        val recentSamePlatform = storeMap.values
+            .filter { it.platform == platform && now - it.updatedAt <= 3 * 60 * 1000L }
+            .maxByOrNull { it.updatedAt }
+
+        val resolvedName = when {
+            !detectedShopName.isNullOrBlank() -> detectedShopName.trim()
+            relay != null -> relay.shopName
+            recentSamePlatform != null -> recentSamePlatform.shopName
+            else -> return
+        }
+
+        val norm = PlatformParsers.normalizeShopKey(resolvedName).ifBlank { resolvedName.lowercase() }
+        // 若已有高相似同平台门店，复用其 key，避免因为店名多了括号分店后缀被拆成两份
+        val existingKey = storeMap.values
+            .filter { it.platform == platform && now - it.updatedAt <= SNAPSHOT_TTL_MS }
+            .firstOrNull { snap ->
+                snap.normalizedName == norm ||
+                    (norm.length >= 2 && snap.normalizedName.length >= 2 &&
+                        (snap.normalizedName.contains(norm) || norm.contains(snap.normalizedName) ||
+                            PlatformParsers.textSimilarity(snap.normalizedName, norm) >= 0.72))
+            }?.key
+
+        val key = existingKey ?: "$platform:$norm"
+        val prev = storeMap[key]
+
+        val mergedDishMap = LinkedHashMap<String, PlatformDish>()
+        prev?.dishes?.forEach { d ->
+            mergedDishMap[dishKey(d)] = d
+        }
+        observedDishes.forEach { d ->
+            val dk = dishKey(d)
+            val old = mergedDishMap[dk]
+            // 若新抓到的价格更完整或带规格标签，覆盖旧项
+            if (old == null || (d.price > 0.0 && (old.price <= 0.0 || d.specLabel.length > old.specLabel.length))) {
+                mergedDishMap[dk] = d
+            }
+        }
+        if (mergedDishMap.isEmpty()) return
+
+        val mergedTags = ((prev?.promoTags.orEmpty()) + promoTags)
+            .map { it.trim() }
+            .filter { it.isNotBlank() && it.length <= 20 }
+            .distinct()
+            .take(8)
+
+        val mergedFr = ((prev?.fullReductions.orEmpty()) + fullReductions)
+            .distinctBy { "${it.threshold}_${it.discount}" }
+            .sortedBy { it.threshold }
+
+        val mergedCp = ((prev?.coupons.orEmpty()) + coupons)
+            .distinctBy { "${it.threshold}_${it.discount}" }
+
+        val updated = CompanionShopSnapshot(
+            key = key,
+            platform = platform,
+            shopName = if ((prev?.shopName?.length ?: 0) >= resolvedName.length && prev != null) prev.shopName else resolvedName,
+            normalizedName = prev?.normalizedName ?: norm,
+            minOrderPrice = minOrderPrice?.takeIf { it > 0.0 } ?: (prev?.minOrderPrice ?: 0.0),
+            baseDeliveryFee = baseDeliveryFee?.takeIf { it >= 0.0 } ?: (prev?.baseDeliveryFee ?: 0.0),
+            promoTags = mergedTags,
+            fullReductions = mergedFr,
+            coupons = mergedCp,
+            dishes = mergedDishMap.values.take(260),
+            updatedAt = now
+        )
+        storeMap[key] = updated
+        publish()
+        persistThrottled(now)
+    }
+
+    fun findMatchingShop(platform: String, shopName: String): CompanionShopSnapshot? {
+        val targetNorm = PlatformParsers.normalizeShopKey(shopName).ifBlank { shopName.trim().lowercase() }
+        if (targetNorm.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val candidates = storeMap.values.filter { it.platform == platform && now - it.updatedAt <= SNAPSHOT_TTL_MS && it.dishes.isNotEmpty() }
+        if (candidates.isEmpty()) return null
+
+        val targetBrand = PlatformParsers.extractShopBrandAndBranch(shopName, "").brand
+        return candidates
+            .map { snap ->
+                val sim = PlatformParsers.textSimilarity(snap.normalizedName, targetNorm)
+                val containsBonus = if (targetNorm.length >= 2 && (snap.normalizedName.contains(targetNorm) || targetNorm.contains(snap.normalizedName))) 0.25 else 0.0
+                val brandMatch = targetBrand.length >= 2 &&
+                    PlatformParsers.extractShopBrandAndBranch(snap.shopName, "").brand == targetBrand
+                val score = sim + containsBonus + if (brandMatch) 0.20 else 0.0
+                snap to score
+            }
+            .filter { it.second >= 0.58 }
+            .maxByOrNull { it.second }
+            ?.first
+    }
+
+    fun toPlatformShopCandidate(snap: CompanionShopSnapshot): PlatformShopCandidate {
+        val hash = shortHash(snap.key)
+        return PlatformShopCandidate(
+            platform = snap.platform,
+            shopId = "cmp_${snap.platform}_$hash",
+            shopName = snap.shopName,
+            address = "来自官方 App 伴侣收录（0风控）",
+            deliveryTimeText = "官方App同步",
+            minOrderPrice = snap.minOrderPrice,
+            baseDeliveryFee = snap.baseDeliveryFee,
+            originalDeliveryFee = snap.baseDeliveryFee,
+            promoTags = (listOf("官方App同步") + snap.promoTags).distinct().take(8),
+            fullReductions = snap.fullReductions,
+            coupons = snap.coupons,
+            previewDishes = snap.dishes
+        )
+    }
+
+    fun findMatchingCandidatesForKeyword(keyword: String): Map<String, List<PlatformShopCandidate>> {
+        val kwNorm = PlatformParsers.normalizeShopKey(keyword).ifBlank { keyword.trim().lowercase() }
+        if (kwNorm.isBlank()) return emptyMap()
+        val now = System.currentTimeMillis()
+        val grouped = mutableMapOf<String, MutableList<PlatformShopCandidate>>()
+        storeMap.values
+            .filter { now - it.updatedAt <= SNAPSHOT_TTL_MS && it.dishes.isNotEmpty() }
+            .filter { snap ->
+                snap.normalizedName.contains(kwNorm) ||
+                    kwNorm.contains(snap.normalizedName) ||
+                    snap.shopName.contains(keyword.trim(), ignoreCase = true) ||
+                    PlatformParsers.textSimilarity(snap.normalizedName, kwNorm) >= 0.52
+            }
+            .sortedByDescending { it.updatedAt }
+            .forEach { snap ->
+                grouped.getOrPut(snap.platform) { mutableListOf() }.add(toPlatformShopCandidate(snap))
+            }
+        return grouped
+    }
+
+    fun buildAggregatedShops(): List<AggregatedShop> {
+        val now = System.currentTimeMillis()
+        val valid = storeMap.values
+            .filter { now - it.updatedAt <= SNAPSHOT_TTL_MS && it.dishes.isNotEmpty() }
+            .sortedByDescending { it.updatedAt }
+        if (valid.isEmpty()) return emptyList()
+        val byPlatform = mutableMapOf<String, MutableList<PlatformShopCandidate>>()
+        valid.forEach { snap ->
+            byPlatform.getOrPut(snap.platform) { mutableListOf() }.add(toPlatformShopCandidate(snap))
+        }
+        return PlatformParsers.aggregateShops(byPlatform, "")
+    }
+
+    fun getAllSnapshots(): List<CompanionShopSnapshot> {
+        val now = System.currentTimeMillis()
+        return storeMap.values
+            .filter { now - it.updatedAt <= SNAPSHOT_TTL_MS && it.dishes.isNotEmpty() }
+            .sortedByDescending { it.updatedAt }
+    }
+
+    fun clearAll() {
+        storeMap.clear()
+        _activeRelay.value = null
+        publish()
+        runCatching { storageFile?.delete() }
+    }
+
+    private fun dishKey(d: PlatformDish): String {
+        val n = d.name.trim().lowercase().replace(Regex("""\s+"""), "")
+        return "${n}_${d.specLabel}"
+    }
+
+    private fun shortHash(raw: String): String {
+        val md = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return md.take(6).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun publish() {
+        _snapshots.value = getAllSnapshots()
+    }
+
+    private fun persistThrottled(now: Long) {
+        if (now - lastPersistAt < 1200L) return
+        lastPersistAt = now
+        val f = storageFile ?: return
+        val list = getAllSnapshots()
+        runCatching {
+            f.writeText(json.encodeToString(list), Charsets.UTF_8)
+        }
+    }
+}

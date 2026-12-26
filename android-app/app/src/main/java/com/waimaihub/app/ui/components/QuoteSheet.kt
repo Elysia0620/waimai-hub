@@ -636,37 +636,124 @@ private fun CostRow(
 }
 
 /**
- * 运行引擎设置弹窗（本地离线 WebView 模式 / 局域网电脑算力加速）。
+ * 运行引擎与双模式防风控设置弹窗（模式 A 本地磁盘缓存 + 模式 B 官方 App 伴侣 + PC 加速）。
  */
 @Composable
 fun EngineSettingsDialog(
     initialUsePc: Boolean,
     initialPcUrl: String,
+    diskCacheCount: Int = 0,
+    companionEnabled: Boolean = false,
+    companionShopCount: Int = 0,
+    onClearDiskCache: () -> Unit = {},
+    onEnableCompanionRoot: () -> Unit = {},
+    onOpenCompanionSettings: () -> Unit = {},
+    onClearCompanion: () -> Unit = {},
     onDismiss: () -> Unit,
     onSave: (Boolean, String) -> Unit
 ) {
     var usePc by remember { mutableStateOf(initialUsePc) }
     var pcUrl by remember { mutableStateOf(initialPcUrl) }
+    var cacheCount by remember(diskCacheCount) { mutableStateOf(diskCacheCount) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(20.dp),
         containerColor = WaimaiColors.SurfaceCard,
-        title = { Text("运行引擎设置", style = MaterialTheme.typography.titleLarge) },
+        title = { Text("双模式引擎与防风控设置", style = MaterialTheme.typography.titleLarge) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = "默认在手机本地直接跑三平台账号比价，不依赖电脑；若局域网内开着 PC 伴侣服务，可打开加速。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = WaimaiColors.TextSecondary
-                )
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 模式 A：30 分钟磁盘缓存
+                Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("模式 A · 低频隐身 WebView 缓存", style = MaterialTheme.typography.titleSmall, color = WaimaiColors.TextPrimary)
+                        Text(
+                            text = "已开启 30 分钟本地持久化缓存与美团单分类懒加载，当前已缓存 $cacheCount 份结果（杀后台重开仍零请求秒读）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WaimaiColors.TextSecondary
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onClearDiskCache()
+                                cacheCount = 0
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("清空 30 分钟本地缓存", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+
+                // 模式 B：官方 App 抄价伴侣
+                Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("模式 B · 官方 App 抄价伴侣", style = MaterialTheme.typography.titleSmall, color = WaimaiColors.TextPrimary)
+                            Text(
+                                text = if (companionEnabled) "运行中" else "未开启",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (companionEnabled) WaimaiColors.DealGreenDark else WaimaiColors.TextTertiary
+                            )
+                        }
+                        Text(
+                            text = "仅白名单监听美团/饿了么/京东官方 App（已收录 $companionShopCount 家门店），遇到 H5 验证码时切官方 App 滑看即 0 风控同步。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WaimaiColors.TextSecondary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!companionEnabled) {
+                                Button(
+                                    onClick = onEnableCompanionRoot,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.DealGreen),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Root一键开", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onOpenCompanionSettings,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("系统设置", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (companionShopCount > 0) {
+                                OutlinedButton(
+                                    onClick = onClearCompanion,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("清收录", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // PC 引擎加速
                 Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("启用 PC 引擎加速", style = MaterialTheme.typography.titleSmall)
+                        Text("启用局域网 PC 引擎加速", style = MaterialTheme.typography.titleSmall)
                         Switch(checked = usePc, onCheckedChange = { usePc = it })
                     }
                 }

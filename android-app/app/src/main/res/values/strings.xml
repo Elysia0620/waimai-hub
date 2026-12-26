@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="companion_service_description">仅定向监听美团、饿了么、淘宝闪购、京东官方外卖 App 的门店与商品价格页面，用于 0 风控同步比价；绝不读取微信、支付宝、输入法或其他任何软件内容。</string>
+</resources>

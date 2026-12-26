@@ -2,20 +2,29 @@ package com.waimaihub.app.webview
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
-import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebMessageCompat
+import androidx.webkit.WebMessagePortCompat
 import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -55,6 +64,7 @@ class OffscreenWebViewPool(private val context: Context) {
     )
 
     private val webViews = ConcurrentHashMap<String, WebView>()
+    val appContext: Context get() = context.applicationContext
     private val pending = ConcurrentHashMap<String, PendingAction>()
     private val pendingVerifyUrls = ConcurrentHashMap<String, String>()
     private val recentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedDeque<CapturedApiEvent>>()
@@ -63,6 +73,8 @@ class OffscreenWebViewPool(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sleepRunnables = ConcurrentHashMap<String, Runnable>()
+    private val activePorts = ConcurrentHashMap<String, WebMessagePortCompat>()
+    private val msgJson = Json { ignoreUnknownKeys = true; isLenient = true }
     @Volatile
     private var foregroundPlatform: String? = null
 
@@ -122,7 +134,9 @@ class OffscreenWebViewPool(private val context: Context) {
     }
 
     init {
-        WebView.setWebContentsDebuggingEnabled(true)
+        // 仅 Debug 构建开启 WebView DevTools 调试；Release 包关闭，减少风控侧环境检测暴露面
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        WebView.setWebContentsDebuggingEnabled(isDebuggable)
         CookieManager.getInstance().setAcceptCookie(true)
     }
 
@@ -189,21 +203,63 @@ class OffscreenWebViewPool(private val context: Context) {
         }
     }
 
-    inner class AndroidJsBridge(private val platform: String) {
-        @JavascriptInterface
-        fun onBridgeResult(reqId: String, resultJson: String) {
-            pending.remove(reqId)?.deferred?.complete(resultJson)
+    /**
+     * 通过 WebViewCompat.createWebMessageChannel 建立私有 MessagePort 通信隧道：
+     * 彻底移除明文 window.WaimaiAndroidBridge 全局注入对象，让风控脚本无法枚举扫描原生 JavaBridge。
+     */
+    private fun attachPrivateMessageChannel(platform: String, view: WebView?) {
+        if (view == null) return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.CREATE_WEB_MESSAGE_CHANNEL) ||
+            !WebViewFeature.isFeatureSupported(WebViewFeature.POST_WEB_MESSAGE)
+        ) {
+            return
         }
+        runCatching {
+            activePorts.remove(platform)?.let { old -> runCatching { old.close() } }
+            val channel = WebViewCompat.createWebMessageChannel(view)
+            val nativePort = channel[0]
+            val jsPort = channel[1]
+            nativePort.setWebMessageCallback(object : WebMessagePortCompat.WebMessageCallbackCompat() {
+                override fun onMessage(port: WebMessagePortCompat, message: WebMessageCompat?) {
+                    val raw = message?.data ?: return
+                    handleBridgeMessage(platform, raw)
+                }
+            })
+            activePorts[platform] = nativePort
+            WebViewCompat.postWebMessage(
+                view,
+                WebMessageCompat("__WM_PORT_INIT__", arrayOf(jsPort)),
+                Uri.parse("*")
+            )
+        }.onFailure { e ->
+            Log.w(TAG, "[$platform] attachPrivateMessageChannel failed", e)
+        }
+    }
 
-        @JavascriptInterface
-        fun onApiCaptured(url: String, status: Int, body: String) {
-            if (body.length > 10) {
-                Log.d(TAG, "[$platform][$status][${body.length}B] ${url.take(140)}")
-                val ev = CapturedApiEvent(platform, url, status, body)
-                val dq = recentEvents.getOrPut(platform) { java.util.concurrent.ConcurrentLinkedDeque() }
-                dq.addLast(ev)
-                while (dq.size > 24) dq.pollFirst()
-                _capturedEvents.tryEmit(ev)
+    private fun handleBridgeMessage(platform: String, raw: String) {
+        runCatching {
+            val obj = msgJson.parseToJsonElement(raw).jsonObject
+            when (obj["t"]?.jsonPrimitive?.contentOrNull) {
+                "api" -> {
+                    val url = obj["u"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val status = obj["s"]?.jsonPrimitive?.intOrNull ?: 200
+                    val body = obj["b"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (body.length > 10) {
+                        Log.d(TAG, "[$platform][$status][${body.length}B] ${url.take(140)}")
+                        val ev = CapturedApiEvent(platform, url, status, body)
+                        val dq = recentEvents.getOrPut(platform) { java.util.concurrent.ConcurrentLinkedDeque() }
+                        dq.addLast(ev)
+                        while (dq.size > 24) dq.pollFirst()
+                        _capturedEvents.tryEmit(ev)
+                    }
+                }
+                "res" -> {
+                    val reqId = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val payload = obj["p"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (reqId.isNotBlank()) {
+                        pending.remove(reqId)?.deferred?.complete(payload)
+                    }
+                }
             }
         }
     }
@@ -246,7 +302,7 @@ class OffscreenWebViewPool(private val context: Context) {
                     }
                 }
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                addJavascriptInterface(AndroidJsBridge(platform), "WaimaiAndroidBridge")
+                // 不再调用 addJavascriptInterface("WaimaiAndroidBridge")，彻底消除 window 全局原生对象暴露
                 webChromeClient = object : WebChromeClient() {
                     override fun onGeolocationPermissionsShowPrompt(
                         origin: String?,
@@ -287,6 +343,7 @@ class OffscreenWebViewPool(private val context: Context) {
                         val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
                         view?.evaluateJavascript(envJs, null)
                         view?.evaluateJavascript(bridgeJs, null)
+                        attachPrivateMessageChannel(platform, view)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -294,6 +351,7 @@ class OffscreenWebViewPool(private val context: Context) {
                         val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
                         view?.evaluateJavascript(envJs, null)
                         view?.evaluateJavascript(bridgeJs, null)
+                        attachPrivateMessageChannel(platform, view)
                         CookieManager.getInstance().flush()
                     }
                 }
@@ -444,6 +502,9 @@ class OffscreenWebViewPool(private val context: Context) {
             val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
             wv.evaluateJavascript(envJs, null)
             wv.evaluateJavascript(bridgeJs, null)
+            if (!activePorts.containsKey(platform)) {
+                attachPrivateMessageChannel(platform, wv)
+            }
             wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
         }
 
@@ -457,6 +518,8 @@ class OffscreenWebViewPool(private val context: Context) {
     fun destroyAll() {
         sleepRunnables.values.forEach { mainHandler.removeCallbacks(it) }
         sleepRunnables.clear()
+        activePorts.values.forEach { runCatching { it.close() } }
+        activePorts.clear()
         webViews.values.forEach { it.destroy() }
         webViews.clear()
         pending.clear()

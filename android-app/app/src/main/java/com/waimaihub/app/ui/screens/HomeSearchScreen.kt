@@ -55,6 +55,7 @@ import com.waimaihub.app.model.AiAlignConfig
 import com.waimaihub.app.model.PlatformAuthState
 import com.waimaihub.app.model.PlatformStageStatus
 import com.waimaihub.app.model.ShopSearchResponse
+import com.waimaihub.app.ui.components.CompanionStatusCard
 import com.waimaihub.app.ui.components.EmptyGuideCard
 import com.waimaihub.app.ui.components.PlatformAuthBar
 import com.waimaihub.app.ui.components.ShopCard
@@ -76,6 +77,9 @@ fun HomeSearchScreen(
     locating: Boolean,
     aiConfig: AiAlignConfig,
     authStates: Map<String, PlatformAuthState>,
+    enabledPlatforms: Set<String>,
+    companionEnabled: Boolean,
+    companionShops: List<AggregatedShop>,
     keyword: String,
     searching: Boolean,
     searchStages: Map<String, PlatformStageStatus>,
@@ -87,6 +91,11 @@ fun HomeSearchScreen(
     onOpenAiSettings: () -> Unit,
     onOpenEngineSettings: () -> Unit,
     onOpenPlatform: (String) -> Unit,
+    onTogglePlatform: (String) -> Unit,
+    onEnableCompanionRoot: () -> Unit,
+    onOpenCompanionSettings: () -> Unit,
+    onClearCompanion: () -> Unit,
+    onRelayOfficialApp: (String) -> Unit,
     onClearHistory: () -> Unit,
     onSelectShop: (AggregatedShop) -> Unit,
     onAdjustBranch: (AggregatedShop) -> Unit
@@ -277,10 +286,12 @@ fun HomeSearchScreen(
                     }
                 }
 
-                // 第三行：三平台账号健康状态胶囊条
+                // 第三行：三平台账号健康状态 + 独立开关胶囊条
                 PlatformAuthBar(
                     authStates = authStates,
-                    onOpenPlatform = onOpenPlatform
+                    enabledPlatforms = enabledPlatforms,
+                    onOpenPlatform = onOpenPlatform,
+                    onTogglePlatform = onTogglePlatform
                 )
             }
         }
@@ -300,7 +311,7 @@ fun HomeSearchScreen(
                 }
             }
 
-            // 需要验证或未登录的单平台快捷处理条（最多提示当前有问题平台，一键直达验证页）
+            // 需要验证或未登录的单平台快捷处理条（同时提供「去验证」与模式 B「官方App抄价（0风控）」双通道）
             val hints = searchResp?.platformHints.orEmpty()
             val actionableHints = hints.entries.filter { (_, msg) ->
                 msg.contains("验证") || msg.contains("滑块") || msg.contains("登录") || msg.contains("风控") || msg.contains("冷却") || msg.contains("切址")
@@ -314,7 +325,23 @@ fun HomeSearchScreen(
                         title = "${brand.cnName}需要处理",
                         subtitle = msg,
                         actionLabel = btnLabel,
-                        onAction = { onOpenPlatform(plat) }
+                        onAction = { onOpenPlatform(plat) },
+                        secondaryActionLabel = "官方App抄价",
+                        onSecondaryAction = { onRelayOfficialApp(plat) }
+                    )
+                }
+            }
+
+            // 模式 B 官方 App 定向伴侣卡片（首页空态始终展示；有已收录门店时随时置顶可见）
+            if (companionShops.isNotEmpty() || (searchResp == null && !searching)) {
+                item(key = "companion_card") {
+                    CompanionStatusCard(
+                        serviceEnabled = companionEnabled,
+                        companionShops = companionShops,
+                        onEnableViaRoot = onEnableCompanionRoot,
+                        onOpenSettings = onOpenCompanionSettings,
+                        onSelectShop = onSelectShop,
+                        onClearAll = onClearCompanion
                     )
                 }
             }

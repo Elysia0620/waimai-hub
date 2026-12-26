@@ -74,6 +74,33 @@
     }
   } catch (e) {}
 
+  // 0.1 零痕迹私有 MessagePort 通信通道（取代明文 window.WaimaiAndroidBridge，防止风控扫描全局桥对象）
+  let __wmPort = null;
+  const __wmPendingMsgs = [];
+  const postToNative = (packet) => {
+    try {
+      const s = JSON.stringify(packet);
+      if (__wmPort) {
+        __wmPort.postMessage(s);
+      } else {
+        if (__wmPendingMsgs.length < 24) __wmPendingMsgs.push(s);
+      }
+    } catch (e) {}
+  };
+  if (!window.__WM_PORT_LISTENER__) {
+    setHiddenFlag('__WM_PORT_LISTENER__', true);
+    window.addEventListener('message', function (ev) {
+      try {
+        if (ev && ev.data === '__WM_PORT_INIT__' && ev.ports && ev.ports[0]) {
+          __wmPort = ev.ports[0];
+          while (__wmPendingMsgs.length > 0) {
+            try { __wmPort.postMessage(__wmPendingMsgs.shift()); } catch (e) { break; }
+          }
+        }
+      } catch (e) {}
+    });
+  }
+
   // 1. Geolocation override so H5 pages get reliable coordinates immediately
   if (!window.__WAIMAI_GEO_HOOKED__ && navigator.geolocation) {
     setHiddenFlag('__WAIMAI_GEO_HOOKED__', true);
@@ -136,9 +163,7 @@
             }
           } catch (e) {}
         }
-        if (window.WaimaiAndroidBridge && window.WaimaiAndroidBridge.onApiCaptured) {
-          window.WaimaiAndroidBridge.onApiCaptured(String(url), Number(status) || 200, t.slice(0, 1500000));
-        }
+        postToNative({ t: 'api', u: String(url), s: Number(status) || 200, b: t.slice(0, 1500000) });
       } catch (e) {}
     };
 
@@ -522,12 +547,11 @@
   setHiddenFlag('__WAIMAI_BRIDGE_READY__', true);
 
   function emit(reqId, ok, data, error) {
-    if (window.WaimaiAndroidBridge && window.WaimaiAndroidBridge.onBridgeResult) {
-      window.WaimaiAndroidBridge.onBridgeResult(
-        reqId,
-        JSON.stringify({ ok: ok, data: data || null, error: error || null })
-      );
-    }
+    postToNative({
+      t: 'res',
+      id: String(reqId || ''),
+      p: JSON.stringify({ ok: ok, data: data || null, error: error || null })
+    });
   }
 
   // 6. 美团整店全量菜单抓取：通过页面内原生 XHR 调用官方 openh5/v2 接口（由 H5guard 自动附加 _token 签名）
@@ -586,6 +610,7 @@
     return {
       id: s.id,
       name: s.name || '',
+      picture: s.picture || s.pic_url || '',
       min_price: s.min_price,
       status: s.status,
       realStatus: s.realStatus,
@@ -596,18 +621,14 @@
     };
   }
 
-  setHiddenFlag('__waimaiFetchMeituanFullMenu', async function (poiIdStr, wmPoiId, lat, lng) {
-    const t0 = Date.now();
-    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    // 等待 H5guard 签名脚本就绪（最多 2.5 秒），避免刚切页就发请求拿到 code=1
-    for (let w = 0; w < 10 && !window.H5guard; w++) {
-      await sleepMs(250);
-    }
+  function wmBuildBaseParams(poiIdStr, wmPoiId, lat, lng) {
     const uuid = wmReadCookieOrLs('openh5_uuid') || wmReadCookieOrLs('wm_uuid') || wmReadCookieOrLs('uuid') || wmReadCookieOrLs('_lxsdk');
     const poiStr = String(poiIdStr || '');
     const poiNum = String(wmPoiId || '-100');
-    const originUrl = 'https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=-100&poi_id_str=' + encodeURIComponent(poiStr);
-    const baseParams = {
+    const originUrl = String(location.href || '').includes('/waimai/mindex/menu')
+      ? String(location.href)
+      : ('https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=' + encodeURIComponent(poiNum) + '&poi_id_str=' + encodeURIComponent(poiStr));
+    return {
       optimus_code: 10,
       optimus_risk_level: 71,
       wmUuidDeregistration: 0,
@@ -629,27 +650,44 @@
       wm_latitude: Math.round((Number(lat) || 31.230416) * 1000000),
       wm_longitude: Math.round((Number(lng) || 121.473701) * 1000000)
     };
+  }
 
-    // 优先复用门店页原生刚加载好的 openh5/v2/poi/food 响应，避免重复请求触发美团滑块
+  function wmExtractVerifyUrl(obj, sample) {
+    const text = (sample || '') + ' ' + (obj ? JSON.stringify(obj) : '');
+    const m = text.match(/https?:\/\/verify\.meituan\.com[^\s"'\\]+/i);
+    return m ? m[0] : '';
+  }
+
+  setHiddenFlag('__waimaiFetchMeituanFullMenu', async function (poiIdStr, wmPoiId, lat, lng, lazyMode) {
+    const t0 = Date.now();
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // 默认开启低风控懒加载模式：0 次额外 menuproducts 脚本 POST，仅读页面原生加载好的首屏 poi/food
+    const isLazy = lazyMode !== false;
+    for (let w = 0; w < 10 && !window.H5guard; w++) {
+      await sleepMs(250);
+    }
+    const poiStr = String(poiIdStr || '');
+    const baseParams = wmBuildBaseParams(poiIdStr, wmPoiId, lat, lng);
+
+    // 优先等待并复用门店页原生刚加载好的 openh5/v2/poi/food 响应，实现真正的 0 额外请求
     let shell = null;
-    try {
-      const cached = window.__WAIMAI_MT_FOOD_CACHE__;
-      if (cached && cached.json && (Date.now() - cached.ts) < 15000 && (!poiStr || String(cached.href || '').includes(poiStr) || String(location.href || '').includes(poiStr))) {
-        shell = { status: 200, json: cached.json, err: null };
-      }
-    } catch (e) {}
+    for (let waitCache = 0; waitCache < 6 && !shell; waitCache++) {
+      try {
+        const cached = window.__WAIMAI_MT_FOOD_CACHE__;
+        if (cached && cached.json && (Date.now() - cached.ts) < 25000 && (!poiStr || String(cached.href || '').includes(poiStr) || String(location.href || '').includes(poiStr))) {
+          shell = { status: 200, json: cached.json, err: null };
+          break;
+        }
+      } catch (e) {}
+      if (waitCache < 5) await sleepMs(260);
+    }
     if (!shell) {
       shell = await wmPostForm('/openh5/v2/poi/food', Object.assign({}, baseParams, {
         geoType: 2, product_spu_id: -1, source: ''
       }), 10000);
     }
 
-    const extractVerifyUrl = (obj, sample) => {
-      const text = (sample || '') + ' ' + (obj ? JSON.stringify(obj) : '');
-      const m = text.match(/https?:\/\/verify\.meituan\.com[^\s"'\\]+/i);
-      return m ? m[0] : '';
-    };
-    const shellVerifyUrl = extractVerifyUrl(shell.json, shell.sample);
+    const shellVerifyUrl = wmExtractVerifyUrl(shell.json, shell.sample);
     const shellRisk = shell.status === 403 || !!shellVerifyUrl || (shell.sample && /verify\.meituan|yoda/i.test(shell.sample)) ||
       (shell.json && (shell.json.code === 406 || String(shell.json.msg || '').includes('验证')));
     if (!shell.json || shell.json.code !== 0 || !shell.json.data) {
@@ -658,6 +696,7 @@
         riskHit: !!shellRisk,
         verifyUrl: shellVerifyUrl,
         tagResults: [],
+        incompleteTags: [],
         poiInfo: null
       };
     }
@@ -676,62 +715,57 @@
       .slice(0, 26);
 
     const tagResults = [];
+    const incompleteTags = [];
     let riskHit = false;
     let verifyUrl = '';
     const skipPagingRe = /加料|小料|配料|周边|兑换券|代金券|须知|套餐券|纸袋|餐具/;
-    // 先把首屏已自带的全部 spus 收集起来，确保即使中途触发风控也能保留已抓商品
     const needFetchQueue = [];
     for (const t of tags) {
       const tagName = t.name || '分类';
-      const tagId = t.tag;
+      const tagId = String(t.tag);
       const allSpus = [];
       const seenIds = new Set();
       (Array.isArray(t.spus) ? t.spus : []).forEach(s => {
         if (s && s.id != null && !seenIds.has(s.id)) { seenIds.add(s.id); allSpus.push(s); }
       });
-      const entry = { tag: String(tagId), tagName, code: 0, spus: allSpus, seenIds, hasNext: t.has_next_page !== false };
+      const hasMore = t.has_next_page !== false || allSpus.length === 0;
+      const entry = { tag: tagId, tagName, code: 0, spus: allSpus, seenIds, hasNext: hasMore };
       tagResults.push(entry);
-      // 仅对首屏未带齐且非加料/周边/券类的主商品分类补拉 menuproducts，减少高频 POST 触发 yoda 滑块
-      if ((entry.hasNext || allSpus.length === 0) && !skipPagingRe.test(tagName)) {
-        needFetchQueue.push(entry);
+      if (hasMore && !skipPagingRe.test(tagName)) {
+        incompleteTags.push({ tag: tagId, tagName });
+        if (!isLazy) needFetchQueue.push(entry);
       }
     }
 
-    // 温和串行补拉缺失分类（单路请求 + 420~700ms 随机抖动），最多 12 次翻页，遇到 403/风控立即止损保留已有商品
+    // 非懒加载模式下也严格限速（最多 4 次翻页，每页间隔 700~1100ms），默认懒加载完全跳过此处（0 次脚本翻页 POST）
     let fetchedCalls = 0;
     for (const entry of needFetchQueue) {
-      if (riskHit || fetchedCalls >= 12) break;
-      let page = 0;
-      while (page < 3 && fetchedCalls < 12) {
-        if (fetchedCalls > 0) {
-          await sleepMs(420 + Math.floor(Math.random() * 280));
-        }
-        fetchedCalls++;
-        const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
-          spu_tag_id: entry.tag,
-          page_index: page,
-          sort_type: 1,
-          tag_type: 1,
-          support_new_page_v3: true
-        }), 10000);
-        const rVerify = extractVerifyUrl(r.json, r.sample);
-        if (r.status === 403 || !!rVerify || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
-          riskHit = true;
-          if (rVerify) verifyUrl = rVerify;
-          entry.code = r.json ? r.json.code : 403;
-          break;
-        }
-        const d = r.json && r.json.data;
-        entry.code = r.json ? r.json.code : -1;
-        if (!d || !Array.isArray(d.product_spu_list)) break;
+      if (riskHit || fetchedCalls >= 4) break;
+      await sleepMs(700 + Math.floor(Math.random() * 400));
+      fetchedCalls++;
+      const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+        spu_tag_id: entry.tag,
+        page_index: 0,
+        sort_type: 1,
+        tag_type: 1,
+        support_new_page_v3: true
+      }), 10000);
+      const rVerify = wmExtractVerifyUrl(r.json, r.sample);
+      if (r.status === 403 || !!rVerify || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
+        riskHit = true;
+        if (rVerify) verifyUrl = rVerify;
+        entry.code = r.json ? r.json.code : 403;
+        break;
+      }
+      const d = r.json && r.json.data;
+      entry.code = r.json ? r.json.code : -1;
+      if (d && Array.isArray(d.product_spu_list)) {
         d.product_spu_list.forEach(s => {
           if (s && s.id != null && !entry.seenIds.has(s.id)) {
             entry.seenIds.add(s.id);
             entry.spus.push(s);
           }
         });
-        if (!d.has_next_page) break;
-        page++;
       }
     }
 
@@ -739,8 +773,10 @@
       error: null,
       riskHit,
       verifyUrl,
+      lazyMode: isLazy,
       shopName: (poiInfo && poiInfo.name) || '',
       poiInfo,
+      incompleteTags,
       tagResults: tagResults.map(e => ({
         tag: e.tag,
         tagName: e.tagName,
@@ -751,12 +787,50 @@
     };
   });
 
+  // 按需温柔补拉美团单个分类（用户点左侧某个分类时才发 1 次请求，完全模拟真人点按节奏）
+  setHiddenFlag('__waimaiFetchMeituanSingleCategory', async function (poiIdStr, wmPoiId, tagId, tagName, lat, lng) {
+    const baseParams = wmBuildBaseParams(poiIdStr, wmPoiId, lat, lng);
+    const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+      spu_tag_id: String(tagId || ''),
+      page_index: 0,
+      sort_type: 1,
+      tag_type: 1,
+      support_new_page_v3: true
+    }), 10000);
+    const rVerify = wmExtractVerifyUrl(r.json, r.sample);
+    if (r.status === 403 || !!rVerify || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
+      return { error: '美团单分类拉取触发安全验证', riskHit: true, verifyUrl: rVerify, tagResults: [] };
+    }
+    const list = (r.json && r.json.data && Array.isArray(r.json.data.product_spu_list)) ? r.json.data.product_spu_list : [];
+    return {
+      error: null,
+      riskHit: false,
+      verifyUrl: '',
+      tagResults: [{
+        tag: String(tagId || ''),
+        tagName: String(tagName || '分类'),
+        code: r.json ? r.json.code : 0,
+        spus: list.map(wmCompactSpu)
+      }]
+    };
+  });
+
   setHiddenFlag('__waimaiInvoke', async function (reqId, platform, action, payloadJson) {
     try {
       const payload = JSON.parse(payloadJson || '{}');
       if (platform === 'meituan' && action === 'fetchMeituanFullMenu') {
         try {
-          const r = await window.__waimaiFetchMeituanFullMenu(payload.poiIdStr, payload.wmPoiId || '-100', payload.lat, payload.lng);
+          const r = await window.__waimaiFetchMeituanFullMenu(payload.poiIdStr, payload.wmPoiId || '-100', payload.lat, payload.lng, payload.lazyMode !== false);
+          if (r && r.error) emit(reqId, false, r, r.error);
+          else emit(reqId, true, r, null);
+        } catch (err) {
+          emit(reqId, false, null, String(err && err.message ? err.message : err));
+        }
+        return;
+      }
+      if (platform === 'meituan' && action === 'fetchMeituanSingleCategory') {
+        try {
+          const r = await window.__waimaiFetchMeituanSingleCategory(payload.poiIdStr, payload.wmPoiId || '-100', payload.tagId, payload.tagName, payload.lat, payload.lng);
           if (r && r.error) emit(reqId, false, r, r.error);
           else emit(reqId, true, r, null);
         } catch (err) {

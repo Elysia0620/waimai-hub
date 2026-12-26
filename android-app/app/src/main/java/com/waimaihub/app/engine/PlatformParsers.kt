@@ -55,19 +55,24 @@ object PlatformParsers {
 
     fun unescapeHtml(raw: String): String {
         if (!raw.contains('&')) return raw
-        return raw
-            .replace("&amp;", "&")
-            .replace("&nbsp;", " ")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace(Regex("""&#(\d+);""")) { m ->
-                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
-            }
-            .replace(Regex("""\s{2,}"""), " ")
-            .trim()
+        var cur = raw
+        // 两轮解码，同时解决饿了么接口偶发的双层转义（如 &amp;amp;）
+        repeat(2) {
+            val next = cur
+                .replace("&amp;", "&")
+                .replace("&nbsp;", " ")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&apos;", "'")
+                .replace(Regex("""&#(\d+);""")) { m ->
+                    m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+                }
+            if (next == cur) return@repeat
+            cur = next
+        }
+        return cur.replace(Regex("""\s{2,}"""), " ").trim()
     }
 
     fun normalizeImageUrl(raw: String?, elemeHashFallback: Boolean = false): String {
@@ -917,7 +922,8 @@ object PlatformParsers {
         val notes: List<String> = emptyList(),
         val poiShippingFee: Double? = null,
         val poiMinOrder: Double? = null,
-        val poiDiscountTexts: List<String> = emptyList()
+        val poiDiscountTexts: List<String> = emptyList(),
+        val incompleteTags: List<Pair<String, String>> = emptyList()
     )
 
     fun isSideDishCategory(category: String): Boolean {
@@ -1082,15 +1088,28 @@ object PlatformParsers {
         val shipFee = poi?.get("shipping_fee").asDbl
         val minOrder = poi?.get("min_price").asDbl ?: extractFirstNumber(poi?.get("min_price").asStr, 0.0).let { if (it > 0) it else null }
         val discounts = poi?.get("discounts").asArr?.mapNotNull { it.asStr }.orEmpty()
+        val incompleteTags = data["incompleteTags"].asArr?.mapNotNull { el ->
+            val o = el.asObj ?: return@mapNotNull null
+            val tid = o["tag"].asStr?.trim().orEmpty()
+            val tname = unescapeHtml(o["tagName"].asStr?.trim().orEmpty())
+            if (tid.isNotBlank() && tname.isNotBlank()) tid to tname else null
+        }.orEmpty()
+        val isLazy = data["lazyMode"].asBool == true
 
         val distinctDishes = dishes.distinctBy { "${it.skuId}_${it.name}_${it.price}" }
+        val summaryNote = if (isLazy && incompleteTags.isNotEmpty()) {
+            "美团低风控首屏：${distinctDishes.size} 项（0 额外脚本请求；可点左侧分类按需补拉其余 ${incompleteTags.size} 个分类）"
+        } else {
+            "美团整店菜单：${catNames.size} 个分类，${spuMap.size} 款商品，展开杯型后 ${distinctDishes.size} 个规格项"
+        }
         return FullMenuParseResult(
             dishes = distinctDishes,
             categoryCount = catNames.size,
-            notes = listOf("美团整店菜单：${catNames.size} 个分类，${spuMap.size} 款商品，展开杯型后 ${distinctDishes.size} 个规格项"),
+            notes = listOf(summaryNote),
             poiShippingFee = shipFee,
             poiMinOrder = minOrder,
-            poiDiscountTexts = discounts
+            poiDiscountTexts = discounts,
+            incompleteTags = incompleteTags
         )
     }
 

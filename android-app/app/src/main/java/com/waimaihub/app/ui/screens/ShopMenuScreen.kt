@@ -79,9 +79,13 @@ fun ShopMenuScreen(
     menuItems: List<UnifiedMenuItem>,
     cartQty: Map<String, Int>,
     comparing: Boolean,
+    incompleteMeituanTags: Map<String, String> = emptyMap(),
+    loadingCategoryName: String? = null,
     onBack: () -> Unit,
     onForceRefresh: () -> Unit,
     onOpenPlatform: (String) -> Unit,
+    onRelayOfficialApp: (String) -> Unit = {},
+    onLoadMeituanCategory: (tagId: String, tagName: String) -> Unit = { _, _ -> },
     onAddCart: (String) -> Unit,
     onRemoveCart: (String) -> Unit,
     onClearCart: () -> Unit,
@@ -108,8 +112,8 @@ fun ShopMenuScreen(
         }
     }
 
-    // 计算左侧分类列表（全部 + 有差价 + 真实业务分类）
-    val categories by remember(menuItems, onlyMultiPlatform, selectedSpec, dishFilter) {
+    // 计算左侧分类列表（全部 + 有差价 + 真实业务分类 + 美团防风控待按需加载的分类）
+    val categories by remember(menuItems, onlyMultiPlatform, selectedSpec, dishFilter, incompleteMeituanTags) {
         derivedStateOf {
             val baseFiltered = menuItems.filter { item ->
                 val okMulti = !onlyMultiPlatform || item.availablePlatforms.size >= 2
@@ -123,6 +127,13 @@ fun ShopMenuScreen(
             baseFiltered.forEach { itItem ->
                 val c = itItem.category.ifBlank { "门店商品" }
                 grouped[c] = (grouped[c] ?: 0) + 1
+            }
+            if (dishFilter.isBlank()) {
+                incompleteMeituanTags.keys.forEach { tagName ->
+                    if (!grouped.containsKey(tagName)) {
+                        grouped[tagName] = 0
+                    }
+                }
             }
             buildList {
                 add("全部" to baseFiltered.size)
@@ -376,6 +387,8 @@ fun ShopMenuScreen(
                     subtitle = verifyActionNote,
                     actionLabel = if (isLogin) "去${brand.cnName}登录" else "去${brand.cnName}验证",
                     onAction = { onOpenPlatform(targetPlat) },
+                    secondaryActionLabel = "官方App抄价",
+                    onSecondaryAction = { onRelayOfficialApp(targetPlat) },
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
@@ -437,10 +450,11 @@ fun ShopMenuScreen(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
+                                    val isLazyTag = incompleteMeituanTags.containsKey(catName)
                                     Text(
-                                        text = "$cnt",
-                                        fontSize = 10.sp,
-                                        color = WaimaiColors.TextTertiary
+                                        text = if (isLazyTag && cnt == 0) "按需加载" else if (isLazyTag) "$cnt · 可补" else "$cnt",
+                                        fontSize = 9.5.sp,
+                                        color = if (isLazyTag) WaimaiColors.BrandOrange else WaimaiColors.TextTertiary
                                     )
                                 }
                             }
@@ -457,6 +471,45 @@ fun ShopMenuScreen(
                         contentPadding = PaddingValues(start = 8.dp, end = 10.dp, top = 8.dp, bottom = 112.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val pendingTagId = incompleteMeituanTags[selectedCategory]
+                        if (pendingTagId != null) {
+                            item(key = "lazy_mt_cat_$pendingTagId") {
+                                val isLoadingThis = loadingCategoryName == selectedCategory
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = !isLoadingThis) {
+                                            onLoadMeituanCategory(pendingTagId, selectedCategory)
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = WaimaiColors.BrandOrangeSoft,
+                                    border = BorderStroke(0.8.dp, WaimaiColors.BrandOrangeBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (isLoadingThis) "正在按需拉取美团「$selectedCategory」..." else "美团「$selectedCategory」防风控未预拉，点此加载（仅1次请求）",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = WaimaiColors.BrandOrangeDark,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (!isLoadingThis) {
+                                            Text(
+                                                text = "加载",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = WaimaiColors.BrandOrange
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if (displayedDishes.isEmpty()) {
                             item(key = "empty_dishes") {
                                 Surface(

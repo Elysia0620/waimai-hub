@@ -9,7 +9,9 @@
         <package android:name="com.sankuai.meituan.takeoutnew" />
         <package android:name="com.sankuai.meituan" />
         <package android:name="me.ele" />
+        <package android:name="com.taobao.taobao" />
         <package android:name="com.jingdong.app.mall" />
+        <package android:name="com.jingdong.pdj" />
     </queries>
 
     <application
@@ -27,5 +29,19 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 模式 B 可选官方 App 比价伴侣：严格通过 packageNames 白名单仅监听外卖官方客户端，零额外敏感权限 -->
+        <service
+            android:name=".companion.WaimaiCompanionService"
+            android:exported="true"
+            android:label="WaimaiHub 官方App比价伴侣"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/waimai_companion_accessibility" />
+        </service>
     </application>
 </manifest>

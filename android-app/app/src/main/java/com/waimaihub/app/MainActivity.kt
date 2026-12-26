@@ -55,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +69,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.waimaihub.app.companion.OfficialAppCompanionStore
+import com.waimaihub.app.companion.WaimaiCompanionService
 import com.waimaihub.app.deeplink.AppLauncher
 import com.waimaihub.app.engine.DeepSeekAligner
 import com.waimaihub.app.engine.HybridEngineRouter
@@ -92,8 +95,10 @@ import com.waimaihub.app.ui.theme.PlatformBrands
 import com.waimaihub.app.ui.theme.WaimaiColors
 import com.waimaihub.app.ui.theme.WaimaiHubTheme
 import com.waimaihub.app.webview.OffscreenWebViewPool
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -104,6 +109,7 @@ private const val KEY_LAST_LAT = "last_lat"
 private const val KEY_LAST_LNG = "last_lng"
 private const val KEY_LAST_LOC_NAME = "last_loc_name"
 private const val KEY_SEARCH_HISTORY = "search_history"
+private const val KEY_ENABLED_PLATFORMS = "enabled_platforms"
 
 class MainActivity : ComponentActivity() {
     private lateinit var webViewPool: OffscreenWebViewPool
@@ -115,6 +121,7 @@ class MainActivity : ComponentActivity() {
 
     private val locationState = mutableStateOf(GeoLocation(39.908823, 116.39747, "点击刷新当前定位"))
     private val locatingState = mutableStateOf(false)
+    private val resumeTickState = mutableStateOf(0)
     private var locationCancelSignal: CancellationSignal? = null
 
     private val locationPermLauncher = registerForActivityResult(
@@ -141,6 +148,7 @@ class MainActivity : ComponentActivity() {
             locationState.value = GeoLocation(savedLat.toDouble(), savedLng.toDouble(), savedLocName ?: "上次定位")
         }
 
+        OfficialAppCompanionStore.init(applicationContext)
         webViewPool = OffscreenWebViewPool(applicationContext)
         deepSeekAligner = DeepSeekAligner(applicationContext)
         localEngine = LocalWebViewEngine(webViewPool, deepSeekAligner)
@@ -164,10 +172,16 @@ class MainActivity : ComponentActivity() {
                     onUpdatePcUrl = { pcBaseUrlValue = it },
                     location = locationState.value,
                     locating = locatingState.value,
+                    resumeTick = resumeTickState.value,
                     onRefreshLocation = { ensureLocationPermissionAndRefresh() }
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeTickState.value = resumeTickState.value + 1
     }
 
     override fun onPause() {
@@ -326,6 +340,7 @@ private fun WaimaiHubAppRoot(
     onUpdatePcUrl: (String) -> Unit,
     location: GeoLocation,
     locating: Boolean,
+    resumeTick: Int,
     onRefreshLocation: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -334,6 +349,14 @@ private fun WaimaiHubAppRoot(
     // 全局核心状态
     var aiConfig by remember { mutableStateOf(deepSeekAligner.loadConfig()) }
     var authStates by remember { mutableStateOf(localEngine.getPlatformAuthStates()) }
+    var enabledPlatforms by remember {
+        val raw = prefs.getString(KEY_ENABLED_PLATFORMS, "meituan,eleme,jd").orEmpty()
+        val parsed = raw.split(",").map { it.trim() }.filter { it in listOf("meituan", "eleme", "jd") }.toSet()
+        mutableStateOf(parsed.ifEmpty { setOf("meituan", "eleme", "jd") })
+    }
+    var companionEnabled by remember { mutableStateOf(WaimaiCompanionService.isServiceEnabled(activity)) }
+    val companionSnapshots by OfficialAppCompanionStore.snapshots.collectAsState()
+    val companionShops = remember(companionSnapshots) { OfficialAppCompanionStore.buildAggregatedShops() }
     var pcUrlState by remember { mutableStateOf(initialPcUrl) }
     var keyword by remember { mutableStateOf("") }
     var searchHistory by remember {
@@ -358,6 +381,8 @@ private fun WaimaiHubAppRoot(
     var menuStages by remember { mutableStateOf<Map<String, PlatformStageStatus>>(emptyMap()) }
     var menuNotes by remember { mutableStateOf<List<String>>(emptyList()) }
     var menuItems by remember { mutableStateOf<List<UnifiedMenuItem>>(emptyList()) }
+    var incompleteMeituanTags by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var loadingCategoryName by remember { mutableStateOf<String?>(null) }
     var cartQty by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
     // 比价账单状态
@@ -407,6 +432,55 @@ private fun WaimaiHubAppRoot(
         return next
     }
 
+    fun togglePlatform(platform: String) {
+        val next = if (platform in enabledPlatforms) {
+            if (enabledPlatforms.size <= 1) {
+                Toast.makeText(activity, "至少保留一个参与比价的平台", Toast.LENGTH_SHORT).show()
+                return
+            }
+            enabledPlatforms - platform
+        } else {
+            enabledPlatforms + platform
+        }
+        enabledPlatforms = next
+        prefs.edit().putString(KEY_ENABLED_PLATFORMS, next.joinToString(",")).apply()
+    }
+
+    fun enableCompanionViaRoot() {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { WaimaiCompanionService.tryEnableViaRoot(activity) }
+            companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
+            if (ok) {
+                Toast.makeText(activity, "已通过 Root 开启官方 App 伴侣（0风控）", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(activity, "未获取到 Root 权限，请在系统无障碍页手动开启「WaimaiHub 官方App比价伴侣」", Toast.LENGTH_LONG).show()
+                WaimaiCompanionService.openAccessibilitySettings(activity)
+            }
+        }
+    }
+
+    fun relayOfficialApp(platform: String, shop: AggregatedShop? = null) {
+        val targetName = shop?.displayName?.ifBlank { keyword } ?: keyword
+        val cand = shop?.platforms?.get(platform)
+        scope.launch {
+            if (!WaimaiCompanionService.isServiceEnabled(activity)) {
+                val rootOk = withContext(Dispatchers.IO) { WaimaiCompanionService.tryEnableViaRoot(activity) }
+                companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
+                if (!rootOk) {
+                    Toast.makeText(activity, "提示：请先开启「官方 App 伴侣」以便滑看后自动同步价格", Toast.LENGTH_LONG).show()
+                }
+            }
+            OfficialAppCompanionStore.setActiveRelay(platform, targetName, cand?.shopId)
+            AppLauncher.launchOfficialAppForRelay(
+                context = activity,
+                platform = platform,
+                shopName = targetName,
+                deepLink = cand?.deepLink,
+                shopId = cand?.shopId
+            )
+        }
+    }
+
     fun triggerSearch(rawKw: String) {
         val kw = rawKw.trim()
         if (kw.isBlank() || searching) return
@@ -417,7 +491,11 @@ private fun WaimaiHubAppRoot(
         scope.launch {
             runCatching {
                 if (router.preferLocal) {
-                    localEngine.searchShopsStreaming(kw, location) { partial, stages ->
+                    localEngine.searchShopsStreaming(
+                        keyword = kw,
+                        location = location,
+                        enabledPlatforms = enabledPlatforms
+                    ) { partial, stages ->
                         searchResp = partial
                         searchStages = stages
                     }
@@ -486,6 +564,7 @@ private fun WaimaiHubAppRoot(
                 Toast.makeText(activity, "加载菜单异常：${e.message}", Toast.LENGTH_SHORT).show()
             }
             authStates = localEngine.getPlatformAuthStates()
+            incompleteMeituanTags = shop.platforms["meituan"]?.shopId?.let { localEngine.getIncompleteMeituanTags(it) }.orEmpty()
             loadingMenu = false
             aiRefining = false
         }
@@ -552,6 +631,26 @@ private fun WaimaiHubAppRoot(
         Toast.makeText(activity, tip, Toast.LENGTH_SHORT).show()
     }
 
+    // 切回前台时刷新伴侣状态，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店
+    LaunchedEffect(resumeTick, companionSnapshots) {
+        companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
+        val curShop = selectedShop
+        if (curShop != null && companionSnapshots.isNotEmpty()) {
+            val merged = runCatching { localEngine.mergeCompanionIntoCurrentMenu(curShop) }.getOrNull()
+            if (merged != null) {
+                val (updatedShop, updatedMenu) = merged
+                val prev = menuItems
+                selectedShop = updatedShop
+                menuItems = updatedMenu.items
+                menuNotes = (updatedMenu.notes + menuNotes).distinct().take(6)
+                if (prev.isNotEmpty() && cartQty.isNotEmpty()) {
+                    cartQty = remapCartQty(prev, updatedMenu.items, cartQty)
+                }
+                Toast.makeText(activity, "已自动同步官方 App 伴侣价格（0风控）", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     // 前台验证浮层打开时，每 800ms 监听是否已经自动滑过验证或登录成功，第一时间给绿色确认条
     LaunchedEffect(activeWebViewPlatform, overlayOpenedAt) {
         val p = activeWebViewPlatform ?: return@LaunchedEffect
@@ -609,6 +708,9 @@ private fun WaimaiHubAppRoot(
                     locating = locating,
                     aiConfig = aiConfig,
                     authStates = authStates,
+                    enabledPlatforms = enabledPlatforms,
+                    companionEnabled = companionEnabled,
+                    companionShops = companionShops,
                     keyword = keyword,
                     searching = searching,
                     searchStages = searchStages,
@@ -620,6 +722,14 @@ private fun WaimaiHubAppRoot(
                     onOpenAiSettings = { showAiSettings = true },
                     onOpenEngineSettings = { showEngineSettings = true },
                     onOpenPlatform = { openPlatformOverlay(it) },
+                    onTogglePlatform = { togglePlatform(it) },
+                    onEnableCompanionRoot = { enableCompanionViaRoot() },
+                    onOpenCompanionSettings = { WaimaiCompanionService.openAccessibilitySettings(activity) },
+                    onClearCompanion = {
+                        OfficialAppCompanionStore.clearAll()
+                        Toast.makeText(activity, "已清空官方 App 伴侣收录", Toast.LENGTH_SHORT).show()
+                    },
+                    onRelayOfficialApp = { plat -> relayOfficialApp(plat, null) },
                     onClearHistory = {
                         searchHistory = emptyList()
                         prefs.edit().remove(KEY_SEARCH_HISTORY).apply()
@@ -637,14 +747,37 @@ private fun WaimaiHubAppRoot(
                     menuItems = menuItems,
                     cartQty = cartQty,
                     comparing = comparing,
+                    incompleteMeituanTags = incompleteMeituanTags,
+                    loadingCategoryName = loadingCategoryName,
                     onBack = {
                         selectedShop = null
                         cartQty = emptyMap()
                         menuItems = emptyList()
                         menuStages = emptyMap()
+                        incompleteMeituanTags = emptyMap()
                     },
                     onForceRefresh = { openShop(curShop, forceRefresh = true) },
                     onOpenPlatform = { openPlatformOverlay(it) },
+                    onRelayOfficialApp = { plat -> relayOfficialApp(plat, curShop) },
+                    onLoadMeituanCategory = { tagId, tagName ->
+                        val mtSid = curShop.platforms["meituan"]?.shopId ?: return@ShopMenuScreen
+                        if (loadingCategoryName != null) return@ShopMenuScreen
+                        loadingCategoryName = tagName
+                        scope.launch {
+                            val resp = runCatching {
+                                localEngine.fetchMeituanCategoryOnDemand(mtSid, tagId, tagName, location, curShop.displayName)
+                            }.getOrNull()
+                            if (resp != null && resp.items.isNotEmpty()) {
+                                val prev = menuItems
+                                menuItems = resp.items
+                                menuNotes = resp.notes
+                                cartQty = remapCartQty(prev, resp.items, cartQty)
+                                incompleteMeituanTags = localEngine.getIncompleteMeituanTags(mtSid)
+                            }
+                            authStates = localEngine.getPlatformAuthStates()
+                            loadingCategoryName = null
+                        }
+                    },
                     onAddCart = { id -> cartQty = cartQty + (id to ((cartQty[id] ?: 0) + 1)) },
                     onRemoveCart = { id ->
                         val next = (cartQty[id] ?: 0) - 1
@@ -778,11 +911,24 @@ private fun WaimaiHubAppRoot(
             )
         }
 
-        // 运行引擎设置弹窗
+        // 运行引擎与双模式防风控设置弹窗
         if (showEngineSettings) {
             EngineSettingsDialog(
                 initialUsePc = !router.preferLocal,
                 initialPcUrl = pcUrlState,
+                diskCacheCount = localEngine.getDiskCacheCount(),
+                companionEnabled = companionEnabled,
+                companionShopCount = companionShops.size,
+                onClearDiskCache = {
+                    localEngine.clearAllDiskCache()
+                    Toast.makeText(activity, "已清空 30 分钟本地磁盘缓存", Toast.LENGTH_SHORT).show()
+                },
+                onEnableCompanionRoot = { enableCompanionViaRoot() },
+                onOpenCompanionSettings = { WaimaiCompanionService.openAccessibilitySettings(activity) },
+                onClearCompanion = {
+                    OfficialAppCompanionStore.clearAll()
+                    Toast.makeText(activity, "已清空官方 App 伴侣收录", Toast.LENGTH_SHORT).show()
+                },
                 onDismiss = { showEngineSettings = false },
                 onSave = { usePc, url ->
                     val cleanUrl = url.ifBlank { "http://127.0.0.1:3721" }
