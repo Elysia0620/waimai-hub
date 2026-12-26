@@ -58,6 +58,12 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         private val hookedWebClientClasses = ConcurrentHashMap.newKeySet<String>()
         private val activeWebPorts = Collections.synchronizedMap(WeakHashMap<WebView, WebMessagePort>())
         private val activePollSeq = Collections.synchronizedMap(WeakHashMap<Any, AtomicInteger>())
+        @Volatile
+        private var cachedGeoLat: Double = 0.0
+        @Volatile
+        private var cachedGeoLng: Double = 0.0
+        @Volatile
+        private var cachedGeoAt: Long = 0L
         private const val WEB_PACKET_SEP = "\n__WM_SEP__\n"
         private val dispatcher = Executors.newSingleThreadExecutor { r ->
             Thread(r, "waimaihub-xposed-ipc").apply { isDaemon = true }
@@ -414,8 +420,31 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     private fun parseHashGeo(url: String): Pair<Double, Double>? {
         val latM = Regex("""_wmlat=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
         val lngM = Regex("""_wmlng=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-        if (latM == null || lngM == null || (latM == 0.0 && lngM == 0.0)) return null
-        return latM to lngM
+        if (latM != null && lngM != null && (latM != 0.0 || lngM != 0.0)) {
+            cachedGeoLat = latM
+            cachedGeoLng = lngM
+            cachedGeoAt = System.currentTimeMillis()
+            return latM to lngM
+        }
+        val now = System.currentTimeMillis()
+        if ((cachedGeoLat != 0.0 || cachedGeoLng != 0.0) && now - cachedGeoAt < 15_000L) {
+            return cachedGeoLat to cachedGeoLng
+        }
+        val ctx = appRef.get()
+        if (ctx != null) {
+            val b = runCatching {
+                ctx.contentResolver.call(BRIDGE_URI, XposedBridgeProvider.METHOD_GET_GEO, null, null)
+            }.getOrNull()
+            val la = b?.getDouble("lat", 0.0) ?: 0.0
+            val lo = b?.getDouble("lng", 0.0) ?: 0.0
+            if (la != 0.0 || lo != 0.0) {
+                cachedGeoLat = la
+                cachedGeoLng = lo
+                cachedGeoAt = now
+                return la to lo
+            }
+        }
+        return null
     }
 
     private fun buildWebSnifferJs(platform: String, onVirtualDisplay: Boolean, pageUrl: String): String {
@@ -468,6 +497,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         cp=Object.assign({},obj);
                         cp[laK]=typeof obj[laK]==='string'?String(wmLat):wmLat;
                         cp[loK]=typeof obj[loK]==='string'?String(wmLng):wmLng;
+                        if('geo' in cp)delete cp.geo;
                         if('cityName' in cp && /北京/.test(String(cp.cityName)))cp.cityName='';
                         if('city' in cp && /北京/.test(String(cp.city)))cp.city='';
                         if('cityId' in cp && (String(cp.cityId)==='1'||String(cp.cityId)==='72'))delete cp.cityId;

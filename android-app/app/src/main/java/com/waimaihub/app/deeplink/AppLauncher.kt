@@ -44,7 +44,7 @@ object AppLauncher {
         if (kw.isBlank()) return@buildList
         val enc = java.net.URLEncoder.encode(kw, "UTF-8")
         val hashGeo = if (lat != 0.0 && lng != 0.0) {
-            String.format(java.util.Locale.US, "#_wmlat=%.6f&_wmlng=%.6f", lat, lng)
+            String.format(java.util.Locale.US, "&_wmlat=%.6f&_wmlng=%.6f", lat, lng)
         } else ""
         when (platform) {
             "eleme" -> {
@@ -117,10 +117,13 @@ object AppLauncher {
                         "https://hour.jd.com/msstore/index?${vPart}storeId=$sid"
                     }
                 val hashGeo = if (lat != 0.0 && lng != 0.0) {
-                    String.format(java.util.Locale.US, "#_wmlat=%.6f&_wmlng=%.6f", lat, lng)
+                    String.format(java.util.Locale.US, "&_wmlat=%.6f&_wmlng=%.6f", lat, lng)
                 } else ""
                 val msstoreUrl = baseMsstore?.let { u ->
-                    if (hashGeo.isNotBlank() && !u.contains("#")) "$u$hashGeo" else u
+                    if (hashGeo.isNotBlank() && !u.contains("_wmlat=")) {
+                        val sep = if (u.contains("?")) "" else "?"
+                        if (sep.isEmpty()) "$u$hashGeo" else "$u?${hashGeo.removePrefix("&")}"
+                    } else u
                 }
                 if (!msstoreUrl.isNullOrBlank()) {
                     val escapedUrl = msstoreUrl.replace("\\", "\\\\").replace("\"", "\\\"")

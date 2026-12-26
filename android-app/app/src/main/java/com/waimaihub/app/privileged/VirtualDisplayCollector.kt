@@ -7,6 +7,7 @@ import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.companion.WaimaiCompanionService
 import com.waimaihub.app.deeplink.AppLauncher
 import com.waimaihub.app.model.PlatformShopCandidate
+import com.waimaihub.app.xposed.XposedStatusBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -114,8 +115,11 @@ object VirtualDisplayCollector {
                 )
             }
             ensureCompanionEnabled(appCtx, backend)
+            if (lat != 0.0 || lng != 0.0) {
+                XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
+            }
 
-            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 18)
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 20)
             if (session == null || session.displayId <= 0) {
                 return@withContext VirtualDisplaySearchResult(
                     success = false,
@@ -157,7 +161,7 @@ object VirtualDisplayCollector {
 
                 var resultList: List<PlatformShopCandidate> = emptyList()
                 var source = "none"
-                val maxWaitMs = if (lsposedActive) 7800L else 5400L
+                val maxWaitMs = if (lsposedActive && platform == "jd") 9500L else if (lsposedActive) 7800L else 5400L
                 val deadline = System.currentTimeMillis() + maxWaitMs
                 var a11yTried = false
 

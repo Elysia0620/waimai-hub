@@ -36,6 +36,7 @@ class XposedBridgeProvider : ContentProvider() {
         const val AUTHORITY = "com.waimaihub.app.xposed.bridge"
         const val METHOD_PING = "ping"
         const val METHOD_PUSH_JSON = "push_json"
+        const val METHOD_GET_GEO = "get_geo"
 
         val ALLOWED_PACKAGES = setOf(
             "com.waimaihub.app",
@@ -73,6 +74,13 @@ class XposedBridgeProvider : ContentProvider() {
             METHOD_PING -> {
                 XposedStatusBridge.recordActivity(appCtx, caller, isDataPacket = false)
                 Bundle().apply { putBoolean("ok", true) }
+            }
+            METHOD_GET_GEO -> {
+                val (la, lo) = XposedStatusBridge.getCurrentGeo(appCtx)
+                Bundle().apply {
+                    putDouble("lat", la)
+                    putDouble("lng", lo)
+                }
             }
             METHOD_PUSH_JSON -> {
                 val platform = extras?.getString("platform").orEmpty()

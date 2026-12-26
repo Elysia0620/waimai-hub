@@ -15,12 +15,18 @@ object XposedStatusBridge {
     private const val KEY_LAST_PING = "last_ping_ms"
     private const val KEY_LAST_PUSH = "last_push_ms"
     private const val KEY_LAST_PKG = "last_pkg"
+    private const val KEY_GEO_LAT = "geo_lat"
+    private const val KEY_GEO_LNG = "geo_lng"
     private const val ACTIVE_WINDOW_MS = 24L * 60 * 60 * 1000L
 
     private val lastPingAt = AtomicLong(0L)
     private val lastPushAt = AtomicLong(0L)
     private val lastPkg = AtomicReference("")
     private val packetCount = AtomicInteger(0)
+    @Volatile
+    private var geoLat: Double = 0.0
+    @Volatile
+    private var geoLng: Double = 0.0
 
     @Volatile
     private var appContext: Context? = null
@@ -33,6 +39,30 @@ object XposedStatusBridge {
         lastPingAt.set(prefs.getLong(KEY_LAST_PING, 0L))
         lastPushAt.set(prefs.getLong(KEY_LAST_PUSH, 0L))
         lastPkg.set(prefs.getString(KEY_LAST_PKG, "").orEmpty())
+        geoLat = prefs.getString(KEY_GEO_LAT, null)?.toDoubleOrNull() ?: 0.0
+        geoLng = prefs.getString(KEY_GEO_LNG, null)?.toDoubleOrNull() ?: 0.0
+    }
+
+    fun updateCurrentGeo(context: Context?, lat: Double, lng: Double) {
+        if (lat == 0.0 && lng == 0.0) return
+        geoLat = lat
+        geoLng = lng
+        val ctx = context?.applicationContext ?: appContext ?: return
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_GEO_LAT, lat.toString())
+            .putString(KEY_GEO_LNG, lng.toString())
+            .apply()
+    }
+
+    fun getCurrentGeo(context: Context? = null): Pair<Double, Double> {
+        if (geoLat != 0.0 || geoLng != 0.0) return geoLat to geoLng
+        val ctx = context?.applicationContext ?: appContext ?: return 0.0 to 0.0
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val la = prefs.getString(KEY_GEO_LAT, null)?.toDoubleOrNull() ?: 0.0
+        val lo = prefs.getString(KEY_GEO_LNG, null)?.toDoubleOrNull() ?: 0.0
+        geoLat = la
+        geoLng = lo
+        return la to lo
     }
 
     @JvmStatic
