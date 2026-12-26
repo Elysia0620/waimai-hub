@@ -184,10 +184,15 @@ fun QuoteResultOverlay(
                                             style = MaterialTheme.typography.titleLarge,
                                             color = Color.White
                                         )
+                                        val heroSub = if (bestResult.breakdown.belowMinOrderGap > 0.005) {
+                                            "还差 ¥${formatMoneyFixed2(bestResult.breakdown.belowMinOrderGap)} 达起送价（起送¥${formatMoney(bestResult.breakdown.minOrderPrice)}）"
+                                        } else {
+                                            "已含打包费、配送费与可用优惠"
+                                        }
                                         Text(
-                                            text = "已含打包费、配送费与可用优惠",
+                                            text = heroSub,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color(0xFFD1FAE5)
+                                            color = if (bestResult.breakdown.belowMinOrderGap > 0.005) Color(0xFFFDE68A) else Color(0xFFD1FAE5)
                                         )
                                     }
                                     Row(verticalAlignment = Alignment.Bottom) {

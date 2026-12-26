@@ -9,25 +9,46 @@ import android.widget.Toast
 import com.waimaihub.app.model.SelectedCartItem
 
 object AppLauncher {
-    fun copyCartSummary(context: Context, items: List<SelectedCartItem>) {
+    fun copyCartSummary(context: Context, items: List<SelectedCartItem>, toastMsg: String = "已复制菜品清单，正在跳转下单") {
         val text = items.joinToString("\n") { "${it.displayName} x${it.quantity}" }
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("WaimaiHub清单", text))
-        Toast.makeText(context, "已复制菜品清单，正在跳转下单", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
     /**
-     * 优先通过官方 DeepLink 唤起对应外卖 App 直达店铺，失败则返回 false 由外层切入内嵌 H5 WebView。
+     * 优先通过官方 DeepLink 唤起对应外卖 App 直达店铺（美团兼容主App与美团外卖App），失败则返回 false 由外层切入内嵌 H5 WebView。
      */
-    fun launchPlatformApp(context: Context, deepLink: String?, items: List<SelectedCartItem>): Boolean {
-        if (deepLink.isNullOrBlank()) return false
-        copyCartSummary(context, items)
-        return runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(deepLink)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun launchPlatformApp(
+        context: Context,
+        platform: String,
+        deepLink: String?,
+        shopId: String?,
+        items: List<SelectedCartItem>
+    ): Boolean {
+        val candidates = buildList {
+            if (!deepLink.isNullOrBlank()) add(deepLink)
+            if (platform == "meituan" && !shopId.isNullOrBlank() && !shopId.startsWith("mt_dom_")) {
+                add("meituanwaimai://waimai.meituan.com/menu?poi_id_str=${java.net.URLEncoder.encode(shopId, "UTF-8")}")
             }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+            if (platform == "eleme" && !shopId.isNullOrBlank() && !shopId.startsWith("ele_dom_")) {
+                add("eleme://restaurant?restaurant_id=$shopId")
+            }
+        }
+        for (link in candidates) {
+            val launched = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                copyCartSummary(context, items, "已复制菜品清单，正在跳转下单")
+                return true
+            }
+        }
+        copyCartSummary(context, items, "未检测到对应客户端，已复制清单并在内嵌页打开")
+        return false
     }
 }

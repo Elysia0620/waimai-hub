@@ -119,7 +119,7 @@ class DeepSeekAligner(context: Context) {
 用户搜索「$keyword」，三个平台分别返回了附近门店列表。
 规则：
 1. 把同一品牌、同一物理分店归入同一组（注意三平台写法差异：如「肯德基宅急送（静安寺店）」「KFC肯德基(南京西路店)」「肯德基（上海静安餐厅）」等，结合品牌、商圈/路名和距离 distM 判断）。
-2. 如果是全国连锁标准快餐/茶饮品牌（肯德基、麦当劳、古茗、瑞幸、霸王茶姬、蜜雪冰城、喜茶、星巴克等），同一品牌下各平台距离最近的同城分店即使括号分店叫法不同，也优先按距离由近到远 1 对 1 归入同一比价组，并在 note 标注「同品牌就近跨平台对齐」。
+2. 只有同一品牌且确实属于同一物理门店/同一商圈（通常距离差 <= 650 米，或分店名指向同一路名/商场）才归入同一组；如果两家分店路名明显不同且距离相差超过 800 米，请拆成各自独立门店，不要强行硬凑！
 3. 严禁把不同品牌（如肯德基与华莱士）归入同一组！
 4. 每组内同一平台最多只放 1 个 id；所有未合并的单店不必输出，系统会自动保留。
 5. 只输出 JSON：{"groups":[{"displayName":"主展示店名","ids":["m1","e2","j1"],"note":"简短说明(可空)"}]}
@@ -145,12 +145,21 @@ class DeepSeekAligner(context: Context) {
 
                 val platMap = LinkedHashMap<String, PlatformShopCandidate>()
                 val tentative = ids.mapNotNull { id -> idToShop[id]?.let { id to it } }
-                // 品牌硬护栏：防止模型幻觉把不同品牌粘到一组
+                // 品牌与距离硬护栏：防止模型幻觉把不同品牌或相距过远的不同分店粘到一组
                 if (tentative.size >= 2) {
-                    val anchorBrand = PlatformParsers.extractShopBrandAndBranch(tentative.first().second.shopName, keyword).brand
+                    val anchorShop = tentative.first().second
+                    val anchorParsed = PlatformParsers.extractShopBrandAndBranch(anchorShop.shopName, keyword)
                     val validTentative = tentative.filter { (_, shop) ->
-                        val b = PlatformParsers.extractShopBrandAndBranch(shop.shopName, keyword).brand
-                        PlatformParsers.textSimilarity(anchorBrand, b) >= 0.55
+                        val parsed = PlatformParsers.extractShopBrandAndBranch(shop.shopName, keyword)
+                        val brandOk = PlatformParsers.textSimilarity(anchorParsed.brand, parsed.brand) >= 0.55
+                        val branchSim = if (anchorParsed.branch.isNotBlank() && parsed.branch.isNotBlank()) {
+                            PlatformParsers.textSimilarity(anchorParsed.branch, parsed.branch)
+                        } else 0.5
+                        val distDiff = if (anchorShop.distanceMeters != null && shop.distanceMeters != null) {
+                            abs(anchorShop.distanceMeters - shop.distanceMeters)
+                        } else null
+                        val farDiffBranch = branchSim < 0.25 && distDiff != null && distDiff > 900.0
+                        brandOk && !farDiffBranch
                     }
                     for ((id, shop) in validTentative) {
                         if (!platMap.containsKey(shop.platform) && used.add(id)) {
@@ -318,7 +327,13 @@ class DeepSeekAligner(context: Context) {
             batches.add(curBatch)
         }
 
-        val sentIds = batches.flatten().map { it.id }.toSet()
+        val crossBatches = batches.filter { b -> b.map { it.platform }.toSet().size >= 2 }
+        if (crossBatches.isEmpty()) {
+            val ms = System.currentTimeMillis() - t0
+            return@withContext baseUnified to "规则已对齐 ${lockedItems.size} 道跨平台主菜，其余 ${tokens.size} 项为单平台独有菜品（${ms}ms）"
+        }
+
+        val sentIds = crossBatches.flatten().map { it.id }.toSet()
 
         data class AiMergeGroup(
             val canonicalName: String,
@@ -328,13 +343,16 @@ class DeepSeekAligner(context: Context) {
             val note: String
         )
 
-        val batchGroups = runCatching {
-            coroutineScope {
-                batches.map { batch ->
-                    async {
-                        val batchPlats = batch.map { it.platform }.toSet()
-                        if (batchPlats.size < 2) return@async emptyList<AiMergeGroup>()
+        data class BatchOutcome(
+            val ok: Boolean,
+            val groups: List<AiMergeGroup>,
+            val errorMsg: String? = null
+        )
 
+        val outcomes = runCatching {
+            coroutineScope {
+                crossBatches.map { batch ->
+                    async {
                         val itemsJson = buildJsonArray {
                             batch.forEach { t ->
                                 addJsonObject {
@@ -367,8 +385,9 @@ class DeepSeekAligner(context: Context) {
                         runCatching {
                             val raw = callChatJson(cfg, sys, usr, maxTokens = 2600)
                             val root = json.parseToJsonElement(raw).jsonObject
-                            val arr = root["merges"]?.jsonArray ?: root["groups"]?.jsonArray ?: return@runCatching emptyList<AiMergeGroup>()
-                            arr.mapNotNull { el ->
+                            val arr = root["merges"]?.jsonArray ?: root["groups"]?.jsonArray
+                                ?: return@runCatching BatchOutcome(true, emptyList())
+                            val parsed = arr.mapNotNull { el ->
                                 val g = el as? JsonObject ?: return@mapNotNull null
                                 val ids = g["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
                                 if (ids.size < 2) return@mapNotNull null
@@ -386,16 +405,24 @@ class DeepSeekAligner(context: Context) {
                                     note = g["note"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                                 )
                             }
-                        }.onFailure {
-                            Log.w(tag, "AI menu batch failed (${batch.size} items)", it)
-                        }.getOrDefault(emptyList())
+                            BatchOutcome(true, parsed)
+                        }.getOrElse { e ->
+                            Log.w(tag, "AI menu batch failed (${batch.size} items)", e)
+                            BatchOutcome(false, emptyList(), e.message ?: "请求异常")
+                        }
                     }
-                }.awaitAll().flatten()
+                }.awaitAll()
             }
         }.getOrElse {
             Log.w(tag, "AI menu batches failed", it)
             return@withContext null
         }
+
+        if (outcomes.none { it.ok }) {
+            Log.w(tag, "All AI menu batches failed: ${outcomes.firstNotNullOfOrNull { it.errorMsg }}")
+            return@withContext null
+        }
+        val batchGroups = outcomes.flatMap { it.groups }
 
         val usedIds = mutableSetOf<String>()
         val aiUnified = mutableListOf<UnifiedMenuItem>()
@@ -435,9 +462,10 @@ class DeepSeekAligner(context: Context) {
                 baseDisplay
             }
             val conf = if (grp.confidence == "medium") "medium" else "high"
+            val stableSig = avail.mapNotNull { p -> platMap[p]?.let { "$p:${it.skuId}" } }.joinToString("|")
             aiUnified.add(
                 UnifiedMenuItem(
-                    unifiedId = "ai_${idx}_${PlatformParsers.normalizeBaseDishName(baseDisplay).hashCode()}_${resolvedSpec.hashCode()}",
+                    unifiedId = "ai_${stableSig.hashCode()}_${PlatformParsers.normalizeBaseDishName(baseDisplay).hashCode()}_${resolvedSpec.hashCode()}",
                     displayName = finalDisplay,
                     normalizedName = PlatformParsers.normalizeBaseDishName(baseDisplay),
                     specLabel = resolvedSpec,

@@ -287,6 +287,7 @@ object PlatformParsers {
 
                 if (basePrice > 0) {
                     val specLbl = extractSpecLabel(pName, rawSpec)
+                    val boxFeeRaw = pObj["box_price"].asDbl ?: pObj["box_fee"].asDbl
                     dishes.add(
                         PlatformDish(
                             platform = "meituan",
@@ -296,7 +297,7 @@ object PlatformParsers {
                             category = "店铺热销",
                             price = basePrice,
                             originalPrice = max(baseOrig, basePrice),
-                            packageFee = 1.0,
+                            packageFee = if (boxFeeRaw != null && boxFeeRaw >= 0.0) boxFeeRaw else 0.0,
                             specLabel = specLbl,
                             rawSpec = rawSpec,
                             hasMultiSpec = (pObj["has_multi_sku"].asBool == true)
@@ -313,6 +314,7 @@ object PlatformParsers {
                     platform = "meituan",
                     shopId = poiIdStr,
                     shopName = name,
+                    venderId = sd["id"].asStr,
                     address = sd["address"].asStr,
                     distanceMeters = parseDistanceMeters(sd["distance"].asStr),
                     deliveryTimeText = sd["delivery_time_tip"].asStr ?: "",
@@ -672,7 +674,13 @@ object PlatformParsers {
             ?: return emptyList<PlatformShopCandidate>() to "京东搜索返回非 JSON"
         val topCode = root["code"].asStr ?: ""
         val subCode = root["subCode"].asStr ?: ""
-        val topMsg = root["msg"].asStr ?: root["tips"].asStr ?: ""
+        val topMsg = root["msg"].asStr ?: root["tips"].asStr ?: root["echo"].asStr ?: ""
+        if (topCode == "3" || topCode == "202" || topCode == "1003" ||
+            topMsg.contains("未登录") || topMsg.contains("请登录") ||
+            cleaned.contains("not login", ignoreCase = true) || cleaned.contains("needLogin", ignoreCase = true)
+        ) {
+            return emptyList<PlatformShopCandidate>() to "京东尚未登录，点「去登录」登录京东账号后即可同步京东价格"
+        }
         if (topCode == "601" || topMsg.contains("非常火爆") || topMsg.contains("验证") || topMsg.contains("风控")) {
             return emptyList<PlatformShopCandidate>() to "京东接口触发安全限流（code=$topCode $topMsg），请点「去处理」完成一次验证或稍后再试"
         }
@@ -1056,7 +1064,14 @@ object PlatformParsers {
                         val sf = sfEl.asObj ?: return@forEachIndexed
                         val price = sf["price"].asDbl ?: 0.0
                         if (price <= 0.0) return@forEachIndexed
-                        val specVal = sf["specs"].asArr?.mapNotNull { v -> v.asObj?.get("value").asStr }?.joinToString(" ").orEmpty()
+                        val specFromArr = sf["specs"].asArr?.mapNotNull { v ->
+                            val vo = v.asObj
+                            vo?.get("value").asStr ?: vo?.get("specValue").asStr ?: vo?.get("name").asStr
+                        }?.joinToString(" ").orEmpty()
+                        val specVal = listOf(specFromArr, sf["spec"].asStr.orEmpty(), sf["specName"].asStr.orEmpty())
+                            .filter { it.isNotBlank() }
+                            .joinToString(" ")
+                            .ifBlank { sf["name"].asStr?.takeIf { it != itemName }.orEmpty() }
                         val lbl = extractSkuCupSpec(specVal, itemName, "$itemName $cat")
                         val pkgRaw = sf["packageFee"].asDbl ?: sf["packingFee"].asDbl ?: sf["packing_fee"].asDbl
                         val pkg = if (pkgRaw != null && pkgRaw >= 0.0) pkgRaw else 1.0
@@ -1423,9 +1438,14 @@ object PlatformParsers {
             if (a.distanceMeters != null && b.distanceMeters != null && abs(a.distanceMeters - b.distanceMeters) <= 450.0) {
                 return max(score, 0.86)
             }
-            // 同品牌且都在同城可配送范围内，最低给到 0.62，允许按最优配对归入同一比价组
-            val withinSameArea = a.distanceMeters == null || b.distanceMeters == null || abs(a.distanceMeters - b.distanceMeters) <= 2800.0
-            return if (withinSameArea) max(score, 0.62) else score
+            // 若两家分店都写明了不同路名/商圈，且距离相差 > 750m，大概率是不同分店，避免错误强绑
+            val bothNamedDiffBranch = pa.branch.isNotBlank() && pb.branch.isNotBlank() && branchSim < 0.25
+            val distDiff = if (a.distanceMeters != null && b.distanceMeters != null) abs(a.distanceMeters - b.distanceMeters) else null
+            if (bothNamedDiffBranch && distDiff != null && distDiff > 750.0) {
+                return min(score, 0.52)
+            }
+            val withinCloseArea = distDiff == null || distDiff <= 1200.0
+            return if (withinCloseArea) max(score, 0.62) else score
         }
 
         return max(fullSim, brandSim * 0.55 + branchSim * 0.25 + distSim * 0.20)
@@ -1712,8 +1732,9 @@ object PlatformParsers {
                 noteParts.add("多规格商品(起步价)，下单时需选杯型")
             }
 
+            val stableSig = platforms.mapNotNull { p -> dishMap[p]?.let { "$p:${it.skuId}" } }.joinToString("|")
             UnifiedMenuItem(
-                unifiedId = "u_${idx}_${anchorNode.norm.hashCode()}_${resolvedSpec.hashCode()}",
+                unifiedId = "u_${stableSig.hashCode()}_${anchorNode.norm.hashCode()}_${resolvedSpec.hashCode()}",
                 displayName = display,
                 normalizedName = anchorNode.norm,
                 specLabel = resolvedSpec,
@@ -1917,7 +1938,6 @@ object PlatformParsers {
             status = if (missing.size == items.size) "ITEMS_MISSING" else "OK",
             errorMessage = when {
                 missing.size == items.size -> "该平台暂未匹配到所选菜品，可点下方去门店核对"
-                belowMinGap > 0 -> "差 ¥$belowMinGap 达到起送价 (起送¥${shop.minOrderPrice})"
                 else -> null
             },
             shopId = shop.shopId,

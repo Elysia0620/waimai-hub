@@ -59,7 +59,7 @@
       if (/catfront|uranus|metric|monitor|h5speed|behavior_report|gm\.mmstat|owl|crayfish|report\.meituan|dreport|lx0\.meituan|h5Config|yinliu|osake|abtest|getVersionInfo|jsTk/i.test(url)) {
         return false;
       }
-      return /openh5\/search\/globalpage|openh5\/poi\/info|openh5\/address\/list|mtop\.|restapi|pizza|daojia\.jd\.com|api\.m\.jd\.com|search_lbsChannelSearch|getShopMainFloor|shop_bpaas_prodlist|shop_bpaas_popup_storeCoupon|deal_bpass_cart_query|address_cmpnt_queryCurrentAddress/i.test(url);
+      return /openh5\/search\/globalpage|openh5\/v2\/poi\/food|openh5\/poi\/info|openh5\/address\/list|mtop\.|restapi|pizza|daojia\.jd\.com|api\.m\.jd\.com|search_lbsChannelSearch|getShopMainFloor|shop_bpaas_prodlist|shop_bpaas_popup_storeCoupon|deal_bpass_cart_query|address_cmpnt_queryCurrentAddress/i.test(url);
     };
 
     const reportCapture = (url, status, text) => {
@@ -86,7 +86,7 @@
           const fnVal = body.get('functionId');
           if (fnVal) bodyStr = 'functionId=' + encodeURIComponent(String(fnVal));
         }
-        const m = bodyStr.match(/(?:^|&)functionId=([A-Za-z0-9_.-]+)/);
+        const m = bodyStr.match(/(?:^|&)functionId=([A-Za-z0-9_.-]+)/) || bodyStr.match(/"functionId"\s*:\s*"([A-Za-z0-9_.-]+)"/);
         if (m && m[1]) {
           return u + (u.includes('?') ? '&' : '?') + '__fn=' + encodeURIComponent(m[1]);
         }
@@ -413,7 +413,18 @@
       const href = String(location.href || '');
       const txt = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
       const addrEl = document.querySelector('.address__text, .headerNavigation__left__address');
-      const addr = addrEl ? (addrEl.innerText || '').trim() : (localStorage.getItem('first_screen_address_cache') || '');
+      let addr = addrEl ? (addrEl.innerText || '').trim() : '';
+      if (!addr) {
+        const rawCache = localStorage.getItem('first_screen_address_cache') || '';
+        if (rawCache.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(rawCache);
+            addr = String(parsed.title || parsed.address || parsed.fullAddress || parsed.poi || '').trim();
+          } catch (e) {}
+        } else {
+          addr = rawCache.trim();
+        }
+      }
       const loginRequired = /plogin\.m\.jd\.com|passport\.jd\.com|\/user\/login/i.test(href) ||
         /京东登录注册|同意协议并登录|短信验证码登录|手机快速注册/.test(txt);
       const riskBlocked = !loginRequired && (
@@ -518,11 +529,21 @@
 
   window.__waimaiFetchMeituanFullMenu = async function (poiIdStr, wmPoiId, lat, lng) {
     const t0 = Date.now();
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // 等待 H5guard 签名脚本就绪（最多 2.5 秒），避免刚切页就发请求拿到 code=1
+    for (let w = 0; w < 10 && !window.H5guard; w++) {
+      await sleepMs(250);
+    }
     const uuid = wmReadCookieOrLs('openh5_uuid') || wmReadCookieOrLs('wm_uuid') || wmReadCookieOrLs('uuid') || wmReadCookieOrLs('_lxsdk');
     const poiStr = String(poiIdStr || '');
     const poiNum = String(wmPoiId || '-100');
     const originUrl = 'https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=-100&poi_id_str=' + encodeURIComponent(poiStr);
     const baseParams = {
+      optimus_code: 10,
+      optimus_risk_level: 71,
+      wmUuidDeregistration: 0,
+      wmUserIdDeregistration: 0,
+      openh5_uuid: uuid,
       wm_poi_id: poiNum,
       poi_id_str: poiStr,
       link_identifier_info: '',
@@ -544,9 +565,12 @@
       geoType: 2, product_spu_id: -1, source: ''
     }), 12000);
 
+    const shellRisk = shell.status === 403 || (shell.sample && /verify\.meituan|yoda/i.test(shell.sample)) ||
+      (shell.json && (shell.json.code === 406 || String(shell.json.msg || '').includes('验证')));
     if (!shell.json || shell.json.code !== 0 || !shell.json.data) {
       return {
-        error: 'v2/poi/food 返回 code=' + (shell.json ? shell.json.code : 'HTTP_' + shell.status) + ' ' + (shell.err || ''),
+        error: 'v2/poi/food 返回 code=' + (shell.json ? shell.json.code + ' ' + (shell.json.msg || '') : 'HTTP_' + shell.status) + ' ' + (shell.err || ''),
+        riskHit: !!shellRisk,
         tagResults: [],
         poiInfo: null
       };
@@ -563,69 +587,75 @@
     const rawTags = Array.isArray(d0.food_spu_tags) ? d0.food_spu_tags : [];
     const tags = rawTags
       .filter(t => t && t.tag != null && (t.name || '') !== '下单须知')
-      .slice(0, 30);
+      .slice(0, 26);
 
-    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const tagResults = [];
-    // 温和节流（每批 2 个 + 批次间 200~340ms 随机抖动），首屏已完整返回的分类直接复用，大幅降低美团风控概率
-    for (let i = 0; i < tags.length; i += 2) {
-      const batch = tags.slice(i, i + 2);
-      const batchRes = await Promise.all(batch.map(async (t) => {
-        const tagName = t.name || '分类';
-        const tagId = t.tag;
-        const allSpus = [];
-        const seenIds = new Set();
-        // 首屏自带 spus 作为兜底合并
-        (Array.isArray(t.spus) ? t.spus : []).forEach(s => {
-          if (s && s.id != null && !seenIds.has(s.id)) { seenIds.add(s.id); allSpus.push(s); }
+    let riskHit = false;
+    // 先把首屏已自带的全部 spus 收集起来，确保即使中途触发风控也能保留已抓商品
+    const needFetchQueue = [];
+    for (const t of tags) {
+      const tagName = t.name || '分类';
+      const tagId = t.tag;
+      const allSpus = [];
+      const seenIds = new Set();
+      (Array.isArray(t.spus) ? t.spus : []).forEach(s => {
+        if (s && s.id != null && !seenIds.has(s.id)) { seenIds.add(s.id); allSpus.push(s); }
+      });
+      const entry = { tag: String(tagId), tagName, code: 0, spus: allSpus, seenIds, hasNext: t.has_next_page !== false };
+      tagResults.push(entry);
+      // 仅对首屏未带齐且非纯须知/周边的分类补拉 menuproducts
+      if (entry.hasNext || allSpus.length === 0) {
+        needFetchQueue.push(entry);
+      }
+    }
+
+    // 温和串行补拉缺失分类（单路请求 + 260~420ms 随机抖动），极大降低美团 yoda 滑块触发率；遇到 403/风控立即止损保留已有商品
+    let fetchedCalls = 0;
+    for (const entry of needFetchQueue) {
+      if (riskHit || fetchedCalls >= 16) break;
+      let page = 0;
+      while (page < 3 && fetchedCalls < 16) {
+        if (fetchedCalls > 0) {
+          await sleepMs(260 + Math.floor(Math.random() * 160));
+        }
+        fetchedCalls++;
+        const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+          spu_tag_id: entry.tag,
+          page_index: page,
+          sort_type: 1,
+          tag_type: 1,
+          support_new_page_v3: true
+        }), 10000);
+        if (r.status === 403 || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
+          riskHit = true;
+          entry.code = r.json ? r.json.code : 403;
+          break;
+        }
+        const d = r.json && r.json.data;
+        entry.code = r.json ? r.json.code : -1;
+        if (!d || !Array.isArray(d.product_spu_list)) break;
+        d.product_spu_list.forEach(s => {
+          if (s && s.id != null && !entry.seenIds.has(s.id)) {
+            entry.seenIds.add(s.id);
+            entry.spus.push(s);
+          }
         });
-        // 如果首屏已带齐该分类全部商品且没有下一页，直接跳过重复请求
-        if (allSpus.length > 0 && t.has_next_page === false) {
-          return {
-            tag: String(tagId),
-            tagName,
-            code: 0,
-            spus: allSpus.map(wmCompactSpu)
-          };
-        }
-        let page = 0;
-        let lastCode = 0;
-        while (page < 5) {
-          const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
-            spu_tag_id: tagId,
-            page_index: page,
-            sort_type: 1,
-            tag_type: 1,
-            support_new_page_v3: true
-          }), 12000);
-          const d = r.json && r.json.data;
-          lastCode = r.json ? r.json.code : -1;
-          if (!d || !Array.isArray(d.product_spu_list)) break;
-          d.product_spu_list.forEach(s => {
-            if (s && s.id != null && !seenIds.has(s.id)) { seenIds.add(s.id); allSpus.push(s); }
-          });
-          if (!d.has_next_page) break;
-          page++;
-          await sleepMs(160 + Math.floor(Math.random() * 140));
-        }
-        return {
-          tag: String(tagId),
-          tagName,
-          code: lastCode,
-          spus: allSpus.map(wmCompactSpu)
-        };
-      }));
-      batchRes.forEach(r => tagResults.push(r));
-      if (i + 2 < tags.length) {
-        await sleepMs(200 + Math.floor(Math.random() * 140));
+        if (!d.has_next_page) break;
+        page++;
       }
     }
 
     return {
       error: null,
+      riskHit,
       shopName: (poiInfo && poiInfo.name) || '',
       poiInfo,
-      tagResults,
+      tagResults: tagResults.map(e => ({
+        tag: e.tag,
+        tagName: e.tagName,
+        code: e.code,
+        spus: e.spus.map(wmCompactSpu)
+      })),
       elapsedMs: Date.now() - t0
     };
   };

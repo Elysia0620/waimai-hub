@@ -6,7 +6,9 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -110,36 +112,92 @@ private fun readDeviceLocation(context: Context): GeoLocation? {
     return GeoLocation(lat = best.latitude, lng = best.longitude, address = "当前定位")
 }
 
+@SuppressLint("MissingPermission")
+private fun requestFreshDeviceLocation(context: Context, onResult: (GeoLocation) -> Unit) {
+    val fineGranted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_FINE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+    val coarseGranted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.ACCESS_COARSE_LOCATION
+    ) == PackageManager.PERMISSION_GRANTED
+    if (!fineGranted && !coarseGranted) return
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val provider = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false) -> LocationManager.FUSED_PROVIDER
+            runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false) -> LocationManager.NETWORK_PROVIDER
+            else -> LocationManager.GPS_PROVIDER
+        }
+        runCatching {
+            lm.getCurrentLocation(provider, null, ContextCompat.getMainExecutor(context)) { loc ->
+                if (loc != null && (loc.latitude != 0.0 || loc.longitude != 0.0)) {
+                    onResult(GeoLocation(lat = loc.latitude, lng = loc.longitude, address = "当前定位"))
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
-    var currentLocation by remember { mutableStateOf(readDeviceLocation(context) ?: GeoLocation()) }
+    val enginePrefs = remember { context.applicationContext.getSharedPreferences("waimaihub_engine_prefs", Context.MODE_PRIVATE) }
+    val savedLat = remember { enginePrefs.getString("last_lat", null)?.toDoubleOrNull() }
+    val savedLng = remember { enginePrefs.getString("last_lng", null)?.toDoubleOrNull() }
+    val persistLocation: (GeoLocation) -> Unit = { loc ->
+        enginePrefs.edit()
+            .putString("last_lat", loc.lat.toString())
+            .putString("last_lng", loc.lng.toString())
+            .apply()
+    }
+
+    var currentLocation by remember {
+        mutableStateOf(
+            readDeviceLocation(context)
+                ?: if (savedLat != null && savedLng != null) GeoLocation(savedLat, savedLng, "上次定位") else GeoLocation()
+        )
+    }
+    val applyNewLocation: (GeoLocation) -> Unit = { loc ->
+        currentLocation = loc
+        persistLocation(loc)
+        webViewPool.updateLocation(loc.lat, loc.lng)
+    }
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants.values.any { it }) {
-            readDeviceLocation(context)?.let { loc ->
-                currentLocation = loc
-                webViewPool.updateLocation(loc.lat, loc.lng)
+            val immediate = readDeviceLocation(context)
+            if (immediate != null) {
+                applyNewLocation(immediate)
+            } else {
+                requestFreshDeviceLocation(context, applyNewLocation)
             }
         }
     }
     LaunchedEffect(Unit) {
         val detected = readDeviceLocation(context)
         if (detected != null) {
-            currentLocation = detected
-            webViewPool.updateLocation(detected.lat, detected.lng)
+            applyNewLocation(detected)
         } else {
             webViewPool.updateLocation(currentLocation.lat, currentLocation.lng)
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
+            val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (hasPerm) {
+                requestFreshDeviceLocation(context, applyNewLocation)
+            } else {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -148,8 +206,8 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
     var showAiDialog by remember { mutableStateOf(false) }
     var showEngineDialog by remember { mutableStateOf(false) }
 
-    var preferLocal by remember { mutableStateOf(true) }
-    var pcUrl by remember { mutableStateOf("http://127.0.0.1:3721") }
+    var preferLocal by remember { mutableStateOf(enginePrefs.getBoolean("prefer_local", true)) }
+    var pcUrl by remember { mutableStateOf(enginePrefs.getString("pc_url", "http://127.0.0.1:3721") ?: "http://127.0.0.1:3721") }
     var engineBadge by remember { mutableStateOf("手机本机实采") }
 
     var keyword by remember { mutableStateOf("古茗") }
@@ -359,6 +417,10 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
             onSave = { newLocal, newUrl ->
                 preferLocal = newLocal
                 pcUrl = newUrl
+                enginePrefs.edit()
+                    .putBoolean("prefer_local", newLocal)
+                    .putString("pc_url", newUrl)
+                    .apply()
                 router.preferLocal = newLocal
                 showEngineDialog = false
                 scope.launch { engineBadge = router.activeEngine().engineLabel }
@@ -415,14 +477,20 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
     }
 
     Box(modifier = Modifier.fillMaxSize().background(WaimaiColors.BgCanvas)) {
-        // 底层真实尺寸挂载三平台 WebView，确保 SPA 完整渲染与网络请求正常触发
+        // 底层真实尺寸挂载三平台 WebView（屏蔽无障碍树与焦点，确保 SPA 完整渲染且不干扰前景交互）
         if (activeWebViewPlatform == null) {
             AndroidView(
                 modifier = Modifier.fillMaxSize().alpha(0.01f),
                 factory = { ctx ->
                     FrameLayout(ctx).apply {
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                        isFocusable = false
+                        isFocusableInTouchMode = false
                         listOf("meituan", "eleme", "jd").forEach { p ->
                             val wv = webViewPool.getOrCreate(p)
+                            wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                            wv.isFocusable = false
+                            wv.isFocusableInTouchMode = false
                             (wv.parent as? ViewGroup)?.removeView(wv)
                             addView(
                                 wv,
@@ -435,8 +503,12 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                     }
                 },
                 update = { container ->
+                    container.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     listOf("meituan", "eleme", "jd").forEach { p ->
                         val wv = webViewPool.getOrCreate(p)
+                        wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                        wv.isFocusable = false
+                        wv.isFocusableInTouchMode = false
                         if (wv.parent != container) {
                             (wv.parent as? ViewGroup)?.removeView(wv)
                             container.addView(
@@ -1130,8 +1202,11 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                 runCatching {
                                                     localEngine.searchExtraDish(shop, extraDishQuery, currentLocation)
                                                 }.onSuccess { resp ->
+                                                    val prevItems = menuItems
                                                     menuItems = resp.items
                                                     menuNotes = resp.notes
+                                                    cartQty = remapCartQty(prevItems, resp.items, cartQty)
+                                                    quoteResp = null
                                                     statusMsg = resp.notes.joinToString("；").ifBlank { "补查完成" }
                                                 }.onFailure {
                                                     statusMsg = "补查单品失败：${it.message}"
@@ -1228,8 +1303,11 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                     menuNotes.any { it.contains("饿了么尚未登录") || it.contains("饿了么需要安全滑块验证") } -> "eleme"
                                     else -> null
                                 }
+                                val menuPartialWarn = menuNotes.firstOrNull {
+                                    it.contains("暂未完整返回") || it.contains("暂未抓到完整") || it.contains("限流") || it.contains("回退")
+                                }
                                 val menuActionLabel = if (menuNotes.any { it.contains("尚未登录") }) "去登录" else "去验证"
-                                val hasMenuRisk = menuActionPlat != null
+                                val hasMenuRisk = menuActionPlat != null || menuPartialWarn != null
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1269,6 +1347,16 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                         .padding(start = 8.dp)
                                                         .clickable { openPlatformDialog(menuActionPlat) }
                                                 )
+                                            } else if (menuPartialWarn != null && !busy) {
+                                                Text(
+                                                    text = "重拉",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = WaimaiColors.BrandOrange,
+                                                    modifier = Modifier
+                                                        .padding(start = 8.dp)
+                                                        .clickable { enterShop(shop, true) }
+                                                )
                                             } else if (menuNotes.isNotEmpty()) {
                                                 Icon(
                                                     imageVector = if (expandMenuNotes) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -1277,6 +1365,15 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                     modifier = Modifier.size(18.dp)
                                                 )
                                             }
+                                        }
+                                        if (!expandMenuNotes && menuPartialWarn != null) {
+                                            Text(
+                                                text = menuPartialWarn,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = WaimaiColors.WarnAmberDark,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
                                         if (expandMenuNotes && menuNotes.isNotEmpty()) {
                                             menuNotes.forEach { n ->
@@ -1376,11 +1473,15 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                         val dish = menuItems.find { it.unifiedId == uid } ?: return@mapNotNull null
                         SelectedCartItem(uid, dish.displayName, qty, dish.specLabel, emptyMap())
                     }
-                    val ok = AppLauncher.launchPlatformApp(context, r.deepLink, selectedItems)
+                    val ok = AppLauncher.launchPlatformApp(context, r.platform, r.deepLink, r.shopId, selectedItems)
                     if (!ok) {
                         scope.launch {
-                            if (!r.checkoutUrl.isNullOrBlank() && r.platform != "meituan") {
-                                webViewPool.navigate(r.platform, r.checkoutUrl)
+                            val targetUrl = r.checkoutUrl?.takeIf { it.startsWith("http") }
+                                ?: if (r.platform == "meituan" && !r.shopName.isNullOrBlank()) {
+                                    "https://h5.waimai.meituan.com/waimai/mindex/searchresults?queryType=12002&keyword=${java.net.URLEncoder.encode(r.shopName, "UTF-8")}&entranceId=0&qwTypeId=11002&mode=search"
+                                } else null
+                            if (!targetUrl.isNullOrBlank()) {
+                                webViewPool.navigate(r.platform, targetUrl)
                             }
                             activeWebViewPlatform = r.platform
                         }
@@ -1388,8 +1489,12 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                 },
                 onOpenEmbedded = { r ->
                     scope.launch {
-                        if (!r.checkoutUrl.isNullOrBlank() && r.platform != "meituan") {
-                            webViewPool.navigate(r.platform, r.checkoutUrl)
+                        val targetUrl = r.checkoutUrl?.takeIf { it.startsWith("http") }
+                            ?: if (r.platform == "meituan" && !r.shopName.isNullOrBlank()) {
+                                "https://h5.waimai.meituan.com/waimai/mindex/searchresults?queryType=12002&keyword=${java.net.URLEncoder.encode(r.shopName, "UTF-8")}&entranceId=0&qwTypeId=11002&mode=search"
+                            } else null
+                        if (!targetUrl.isNullOrBlank()) {
+                            webViewPool.navigate(r.platform, targetUrl)
                         }
                         activeWebViewPlatform = r.platform
                     }
@@ -1556,7 +1661,16 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                             factory = {
                                 webViewPool.getOrCreate(platform).apply {
                                     (parent as? ViewGroup)?.removeView(this)
+                                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                    isFocusable = true
+                                    isFocusableInTouchMode = true
+                                    requestFocus()
                                 }
+                            },
+                            update = { wv ->
+                                wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                                wv.isFocusable = true
+                                wv.isFocusableInTouchMode = true
                             },
                             modifier = Modifier.fillMaxSize()
                         )

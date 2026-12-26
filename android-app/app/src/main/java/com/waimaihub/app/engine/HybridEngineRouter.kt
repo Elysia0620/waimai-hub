@@ -62,6 +62,8 @@ class LocalWebViewEngine(
     fun clearPlatformRiskCooldown(platform: String) {
         platformRiskCooldownUntil.remove(platform)
         searchCache.clear()
+        val prefix = "$platform:"
+        menuPlatformCache.keys.filter { it.startsWith(prefix) }.forEach { menuPlatformCache.remove(it) }
     }
 
     fun registerShopCandidates(shop: AggregatedShop) {
@@ -175,9 +177,21 @@ class LocalWebViewEngine(
 
         val ruleAggregated = PlatformParsers.aggregateShops(byPlatform, kw)
         val activePlatCount = byPlatform.values.count { it.isNotEmpty() }
-        val hasUnmergedShops = activePlatCount >= 2 && ruleAggregated.any { it.matchedCount < activePlatCount }
-        val aggregated = if (hasUnmergedShops && deepSeekAligner?.loadConfig()?.isReady == true) {
-            val aiShops = deepSeekAligner.alignShops(kw, byPlatform)
+        // 仅在 >=2 平台存在同一品牌尚未归并的分店时才调用 AI 门店对齐（并限制 10s 硬超时），避免无意义拖慢搜店速度
+        val unmergedBrandPlats = mutableMapOf<String, MutableSet<String>>()
+        ruleAggregated.filter { it.matchedCount < activePlatCount }.forEach { grp ->
+            grp.platforms.forEach { (p, cand) ->
+                val b = PlatformParsers.extractShopBrandAndBranch(cand.shopName, kw).brand
+                if (b.isNotBlank()) {
+                    unmergedBrandPlats.getOrPut(b) { mutableSetOf() }.add(p)
+                }
+            }
+        }
+        val hasMergeableSameBrand = activePlatCount >= 2 && unmergedBrandPlats.values.any { it.size >= 2 }
+        val aggregated = if (hasMergeableSameBrand && deepSeekAligner?.loadConfig()?.isReady == true) {
+            val aiShops = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                deepSeekAligner.alignShops(kw, byPlatform)
+            }
             if (aiShops != null && aiShops.first.isNotEmpty()) {
                 aiShops.first
             } else {
@@ -336,6 +350,18 @@ class LocalWebViewEngine(
             emptyList<PlatformShopCandidate>() to null
         }
 
+        // 若搜索接口返回空包（典型为京东未登录前先回 522B 空 JSON，约 500~900ms 后页面 JS 才重定向到 plogin），稍等片刻再检测跳转，防止误报地址错误
+        if (shops.isEmpty() && baseHint.isNullOrBlank()) {
+            delay(850L)
+            if (isJdLoginPage()) {
+                return emptyList<PlatformShopCandidate>() to loginHint
+            }
+            if (isJdRiskPage()) {
+                markRiskCooldown("jd")
+                return emptyList<PlatformShopCandidate>() to riskHint
+            }
+        }
+
         val inspectRaw = runCatching { pool.evalJs("jd", "window.__waimaiInspectJdPage()") }.getOrDefault("")
         val inspectObj = runCatching {
             val unwrapped = PlatformParsers.unquoteJsString(inspectRaw)
@@ -357,11 +383,17 @@ class LocalWebViewEngine(
             markRiskCooldown("jd")
         }
 
+        val isDefaultBeijingMismatch = !jdAddr.isNullOrBlank() &&
+            (jdAddr.contains("朝阳公园") || jdAddr.contains("朝阳") || jdAddr.contains("北京")) &&
+            !(pool.currentLat in 39.4..41.1 && pool.currentLng in 115.4..117.5)
+
         val hint = buildString {
             if (!baseHint.isNullOrBlank()) append(baseHint)
-            if (!jdAddr.isNullOrBlank() && (jdAddr.contains("朝阳") || jdAddr.contains("北京") || shops.isEmpty())) {
+            if (isDefaultBeijingMismatch) {
                 if (isNotEmpty()) append("；")
                 append("京东当前地址: $jdAddr（点「去处理」可切回本地收货地址）")
+            } else if (shops.isEmpty() && baseHint.isNullOrBlank() && !jdAddr.isNullOrBlank()) {
+                append("京东附近暂未搜到该店（当前地址: $jdAddr，可点「去处理」确认地址或登录态）")
             }
         }.ifBlank { null }
 
@@ -423,45 +455,66 @@ class LocalWebViewEngine(
                             markRiskCooldown("meituan")
                             pNotes.add("美团需要安全滑块验证：请在弹出的美团窗口完成验证后点「完成并返回」，系统将自动补拉美团菜单")
                         } else {
-                            val mtHome = OffscreenWebViewPool.HOME_URLS["meituan"] ?: "https://h5.waimai.meituan.com/waimai/mindex/search"
+                            // 必须在美团 menu 页上下文调 openh5/v2/poi/food，避免在 searchresults 页上收到 code=1
+                            val targetMenuUrl = cached.shopUrl?.takeIf { it.contains("/waimai/mindex/menu") }
+                                ?: "https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=-100&poi_id_str=${urlEncode(sid)}"
                             val curMtUrl = runCatching { pool.getCurrentUrl("meituan") }.getOrDefault("")
-                            if (!curMtUrl.startsWith(mtHome)) {
-                                pool.navigate("meituan", mtHome)
-                                delay(3200L)
+                            val alreadyOnMenu = curMtUrl.contains("/waimai/mindex/menu") && curMtUrl.contains(sid)
+                            if (!alreadyOnMenu) {
+                                pool.navigate("meituan", targetMenuUrl)
+                                // 轮询等待 H5guard 就绪（通常 1.0~1.8 秒），替代死等 3.2 秒
+                                var waited = 0L
+                                while (waited < 3600L) {
+                                    delay(350L)
+                                    waited += 350L
+                                    if (pool.isRiskPage("meituan") || pool.isLoginPage("meituan")) break
+                                    val ready = runCatching { pool.evalJs("meituan", "Boolean(window.H5guard)") }.getOrDefault("false")
+                                    if (ready.contains("true")) break
+                                }
                             } else {
-                                delay(400L)
+                                delay(250L)
                             }
-                            val payload = """{"poiIdStr":"${jsEscape(sid)}","wmPoiId":"-100","lat":${location.lat},"lng":${location.lng}}"""
+                            val wmPoiNum = cached.venderId?.takeIf { it.isNotBlank() && it.all(Char::isDigit) } ?: "-100"
+                            val payload = """{"poiIdStr":"${jsEscape(sid)}","wmPoiId":"${jsEscape(wmPoiNum)}","lat":${location.lat},"lng":${location.lng}}"""
 
                             var full: PlatformParsers.FullMenuParseResult? = null
                             var failReason = ""
                             var mtRiskHit = false
-                            repeat(2) { attempt ->
-                                if (full == null || full!!.dishes.size < 10) {
-                                    if (attempt > 0) delay(1500L)
-                                    val raw = runCatching {
-                                        pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 40000L)
-                                    }.getOrElse { e ->
-                                        failReason = e.message ?: "调用超时"
-                                        null
-                                    }
-                                    if (raw != null && (raw.contains("verify.meituan.com") || raw.contains("yoda"))) {
-                                        mtRiskHit = true
-                                    }
-                                    val parsed = raw?.let { runCatching { PlatformParsers.parseMeituanFullMenu(it) }.getOrNull() }
-                                    if (parsed != null && parsed.dishes.size >= 10) {
-                                        full = parsed
-                                    } else {
-                                        failReason = parsed?.notes?.firstOrNull() ?: failReason.ifBlank { "整店菜单响应为空" }
+                            if (pool.isLoginPage("meituan")) {
+                                failReason = "美团尚未登录"
+                            } else if (pool.isRiskPage("meituan")) {
+                                mtRiskHit = true
+                            } else {
+                                repeat(2) { attempt ->
+                                    if (!mtRiskHit && (full == null || full!!.dishes.size < 5)) {
+                                        if (attempt > 0) delay(1200L)
+                                        val raw = runCatching {
+                                            pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 35000L)
+                                        }.getOrElse { e ->
+                                            failReason = e.message ?: "调用超时"
+                                            null
+                                        }
+                                        if (raw != null && (raw.contains("verify.meituan.com") || raw.contains("yoda") || raw.contains("\"riskHit\":true"))) {
+                                            mtRiskHit = true
+                                        }
+                                        val parsed = raw?.let { runCatching { PlatformParsers.parseMeituanFullMenu(it) }.getOrNull() }
+                                        if (parsed != null && parsed.dishes.size >= 5) {
+                                            full = parsed
+                                        } else {
+                                            failReason = parsed?.notes?.firstOrNull() ?: failReason.ifBlank { "整店菜单响应为空" }
+                                        }
                                     }
                                 }
                             }
 
                             val okFull = full
-                            if (okFull != null && okFull.dishes.size >= 10) {
+                            if (okFull != null && okFull.dishes.size >= 5) {
                                 mtList.clear()
                                 mtList.addAll(okFull.dishes)
                                 pNotes.addAll(okFull.notes)
+                                if (mtRiskHit) {
+                                    pNotes.add("美团部分后续分类触发限流，已保留已抓取的 ${okFull.dishes.size} 项商品")
+                                }
                                 val updatedShop = cached.copy(
                                     minOrderPrice = okFull.poiMinOrder?.takeIf { v -> v > 0 } ?: cached.minOrderPrice,
                                     baseDeliveryFee = okFull.poiShippingFee ?: cached.baseDeliveryFee,
@@ -469,9 +522,11 @@ class LocalWebViewEngine(
                                 )
                                 shopCache[cKey] = updatedShop
                                 menuPlatformCache[cKey] = CachedPlatformMenu(okFull.dishes, okFull.notes, System.currentTimeMillis())
+                            } else if (pool.isLoginPage("meituan")) {
+                                pNotes.add("美团尚未登录：点「去登录」登录后返回即可自动补拉美团菜单")
                             } else if (mtRiskHit || pool.isRiskPage("meituan")) {
                                 markRiskCooldown("meituan")
-                                pNotes.add("美团需要安全滑块验证：请在弹出的美团窗口完成验证后点「完成并返回」，系统将自动补拉美团菜单")
+                                pNotes.add("美团需要安全滑块验证：点「去验证」完成验证后点「完成并返回」即可补拉美团菜单")
                             } else {
                                 pNotes.add("美团整店菜单暂未完整返回（$failReason），已先用预览热销菜兜底；点全网比价会自动补查所选单品")
                             }
@@ -776,10 +831,14 @@ class LocalWebViewEngine(
                 coroutineScope {
                     val jobs = missingPlats.map { p ->
                         p to async {
-                            // 优先复用已拉取的本地门店菜单池，命中同规格 SKU 即刻返回，零网络请求且不触发平台风控
+                            // 优先复用已拉取的本地门店菜单池：规则已高置信度命中同规格时直接秒回，仅在规则未命中/存疑时调用 AI，避免无谓阻塞比价
                             val localPool = lastMenuByPlatform[p].orEmpty()
                             if (localPool.isNotEmpty()) {
                                 val localRule = PlatformParsers.findBestRuleMatch(item.displayName, targetSpec, refPrice, localPool)
+                                if (localRule.first != null && localRule.second) {
+                                    val hitNote = localRule.third.ifBlank { "复用已拉取门店菜单" }
+                                    return@async Triple(localRule.first, true, hitNote)
+                                }
                                 val localAi = deepSeekAligner?.takeIf { it.loadConfig().isReady }?.pickBestDishCandidate(
                                     shopName = shopName,
                                     targetName = item.displayName,
@@ -787,11 +846,9 @@ class LocalWebViewEngine(
                                     targetPrice = refPrice,
                                     candidates = localPool
                                 )
-                                // 修复短路问题：仅当 AI 命中了商品（无论规格是否一致）才采信 AI；若 AI 返回空/超时，继续使用本地规则复核
-                                val localMatch = if (localAi != null && localAi.first != null) localAi else localRule
-                                if (localMatch.first != null && localMatch.second) {
-                                    val hitNote = localMatch.third.ifBlank { "复用已拉取门店菜单" }
-                                    return@async Triple(localMatch.first, true, hitNote)
+                                if (localAi != null && localAi.first != null && localAi.second) {
+                                    val hitNote = localAi.third.ifBlank { "AI 复用已拉取门店菜单" }
+                                    return@async Triple(localAi.first, true, hitNote)
                                 }
                             }
 
@@ -886,6 +943,13 @@ class LocalWebViewEngine(
             }
         }
 
+        val validOrderable = quoteResults
+            .filter {
+                it.status == "OK" && it.missingItems.isEmpty() && it.breakdown != null &&
+                    it.breakdown.belowMinOrderGap <= 0.005
+            }
+            .sortedBy { it.breakdown!!.finalPrice }
+
         val validComplete = quoteResults
             .filter { it.status == "OK" && it.missingItems.isEmpty() && it.breakdown != null }
             .sortedBy { it.breakdown!!.finalPrice }
@@ -894,7 +958,11 @@ class LocalWebViewEngine(
             .filter { it.status == "OK" && it.breakdown != null }
             .sortedBy { it.breakdown!!.finalPrice }
 
-        val ranking = if (validComplete.isNotEmpty()) validComplete else validAny
+        val ranking = when {
+            validOrderable.isNotEmpty() -> validOrderable
+            validComplete.isNotEmpty() -> validComplete
+            else -> validAny
+        }
         val cheapest = ranking.firstOrNull()?.platform
         val savings = if (ranking.size >= 2) {
             val diff = ranking.last().breakdown!!.finalPrice - ranking.first().breakdown!!.finalPrice
@@ -904,6 +972,7 @@ class LocalWebViewEngine(
         val sortedDisplay = quoteResults.sortedWith(
             compareBy<PlatformQuoteResult> { if (it.status == "OK") 0 else 1 }
                 .thenBy { it.missingItems.size }
+                .thenBy { if ((it.breakdown?.belowMinOrderGap ?: 0.0) <= 0.005) 0 else 1 }
                 .thenBy { it.breakdown?.finalPrice ?: Double.MAX_VALUE }
         )
 
