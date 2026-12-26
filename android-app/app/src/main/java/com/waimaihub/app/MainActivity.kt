@@ -541,7 +541,7 @@ private fun WaimaiHubAppRoot(
         }
     }
 
-    fun triggerSearch(rawKw: String) {
+    fun triggerSearch(rawKw: String, forceRefresh: Boolean = false) {
         val kw = rawKw.trim()
         if (kw.isBlank() || searching) return
         keyword = kw
@@ -554,7 +554,8 @@ private fun WaimaiHubAppRoot(
                     localEngine.searchShopsStreaming(
                         keyword = kw,
                         location = location,
-                        enabledPlatforms = enabledPlatforms
+                        enabledPlatforms = enabledPlatforms,
+                        forceRefresh = forceRefresh
                     ) { partial, stages ->
                         searchResp = partial
                         searchStages = stages
@@ -824,7 +825,8 @@ private fun WaimaiHubAppRoot(
                     searchResp = searchResp,
                     searchHistory = searchHistory,
                     onKeywordChange = { keyword = it },
-                    onSearch = { triggerSearch(it) },
+                    onSearch = { triggerSearch(it, forceRefresh = false) },
+                    onForceSearch = { triggerSearch(it, forceRefresh = true) },
                     onRefreshLocation = onRefreshLocation,
                     onOpenChannelCenter = { showChannelCenter = true },
                     onOpenAiSettings = { showAiSettings = true },

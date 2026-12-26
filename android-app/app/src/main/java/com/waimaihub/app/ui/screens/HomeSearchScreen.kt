@@ -89,6 +89,7 @@ fun HomeSearchScreen(
     searchHistory: List<String>,
     onKeywordChange: (String) -> Unit,
     onSearch: (String) -> Unit,
+    onForceSearch: (String) -> Unit = onSearch,
     onRefreshLocation: () -> Unit,
     onOpenChannelCenter: () -> Unit,
     onOpenAiSettings: () -> Unit,
@@ -489,11 +490,32 @@ fun HomeSearchScreen(
                             style = MaterialTheme.typography.titleSmall,
                             color = WaimaiColors.TextPrimary
                         )
-                        Text(
-                            text = if (searching) "其余平台补齐中..." else "${searchResp?.elapsedMs ?: 0}ms",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = WaimaiColors.TextTertiary
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (searching) "其余平台补齐中..." else "${searchResp?.elapsedMs ?: 0}ms",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = WaimaiColors.TextTertiary
+                            )
+                            if (!searching && keyword.isNotBlank()) {
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { onForceSearch(keyword) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = WaimaiColors.SurfaceSubtle
+                                ) {
+                                    Text(
+                                        text = "重搜",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = WaimaiColors.BrandOrange,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 

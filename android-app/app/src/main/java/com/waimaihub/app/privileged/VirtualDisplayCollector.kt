@@ -155,7 +155,7 @@ object VirtualDisplayCollector {
 
                 var resultList: List<PlatformShopCandidate> = emptyList()
                 var source = "none"
-                val maxWaitMs = if (lsposedActive) 5600L else 4800L
+                val maxWaitMs = if (lsposedActive) 7800L else 5400L
                 val deadline = System.currentTimeMillis() + maxWaitMs
                 var a11yTried = false
 

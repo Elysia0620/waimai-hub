@@ -601,8 +601,10 @@ class LocalWebViewEngine(
             platformHints = hints.toMap(),
             platformCandidates = byPlatform.toMap()
         )
-        if (aggregated.isNotEmpty() && hints.values.none {
-                it.contains("验证") || it.contains("限流") || it.contains("风控") || it.contains("尚未登录")
+        val allEnabledFound = activeSet.all { !byPlatform[it].isNullOrEmpty() }
+        if (aggregated.isNotEmpty() && allEnabledFound && errors.isEmpty() && hints.values.none {
+                it.contains("验证") || it.contains("限流") || it.contains("风控") ||
+                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到")
             }
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
@@ -698,8 +700,10 @@ class LocalWebViewEngine(
         )
         val activeSet = enabledPlatforms.ifEmpty { setOf("meituan", "eleme", "jd") }
         val sKey = "${kw.lowercase()}|${"%.3f".format(location.lat)}|${"%.3f".format(location.lng)}|${activeSet.sorted().joinToString(",")}"
-        if (aggregated.isNotEmpty() && hints.values.none {
-                it.contains("验证") || it.contains("限流") || it.contains("风控") || it.contains("尚未登录")
+        val allEnabledFound = activeSet.all { !byPlatform[it].isNullOrEmpty() }
+        if (aggregated.isNotEmpty() && allEnabledFound && errors.isEmpty() && hints.values.none {
+                it.contains("验证") || it.contains("限流") || it.contains("风控") ||
+                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到")
             }
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())

@@ -9,6 +9,8 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.webkit.ValueCallback
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.WebView
@@ -19,10 +21,12 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -53,6 +57,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         private val lastSentTime = AtomicLong(0L)
         private val hookedWebClientClasses = ConcurrentHashMap.newKeySet<String>()
         private val activeWebPorts = Collections.synchronizedMap(WeakHashMap<WebView, WebMessagePort>())
+        private val activePollSeq = Collections.synchronizedMap(WeakHashMap<Any, AtomicInteger>())
         private const val WEB_PACKET_SEP = "\n__WM_SEP__\n"
         private val dispatcher = Executors.newSingleThreadExecutor { r ->
             Thread(r, "waimaihub-xposed-ipc").apply { isDaemon = true }
@@ -163,14 +168,18 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
             }
         }
 
-        // 8. 官方 App 内嵌 WebView（京东 WebActivity/XWebView、美团 KNBWebView、饿了么 WebView）私有 MessagePort 响应直读：
-        //    彻底复用官方 App 自身已登录态与原生签名，免 WaimaiHub 外部 H5 登录！
-        hookInAppWebViews(platform)
+        // 8. 官方 App 全内核内嵌 WebView 统一嗅探：
+        //    覆盖标准 android.webkit.WebView + 京东 DongCore (XWebView / JDWebView) + 美团 TitansWebView / MTWebView + 饿了么 AppUCWebView！
+        //    采用通用 evaluateJavascript 队列拉取（零 addJavascriptInterface、不依赖 WebMessageChannel），彻底兼容自研内核！
+        hookInAppWebViews(platform, cl)
     }
 
-    private fun isTakeoutWebUrl(platform: String, url: String?): Boolean {
+    private fun isTakeoutWebUrl(platform: String, url: String?, onVirtualDisplay: Boolean = false): Boolean {
         if (url.isNullOrBlank()) return false
         val u = url.lowercase()
+        if (onVirtualDisplay && (u.startsWith("http://") || u.startsWith("https://"))) {
+            if (u.contains("jd.com") || u.contains("meituan.com") || u.contains("ele.me")) return true
+        }
         return when (platform) {
             "jd" -> u.contains("hour.jd.com") || u.contains("daojia.jd.com")
             "meituan" -> u.contains("waimai.meituan.com") || u.contains("meituan.com/waimai")
@@ -179,8 +188,18 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun hookInAppWebViews(platform: String) {
+    private fun isViewOnVirtualDisplay(viewObj: Any?): Boolean {
+        val v = viewObj as? View ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { (v.display?.displayId ?: 0) > 0 }.getOrDefault(false)
+        } else {
+            false
+        }
+    }
+
+    private fun hookInAppWebViews(platform: String, cl: ClassLoader) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        // A. 标准 android.webkit.WebView
         runCatching {
             XposedHelpers.findAndHookMethod(
                 WebView::class.java,
@@ -194,17 +213,45 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 }
             )
         }
+        hookWebContainerLoadUrl(platform, WebView::class.java)
+
+        // B. 京东 DongCore (XWebView / JDWebView)、美团 (TitansWebView / MTWebView)、饿了么 (AppUCWebView)
+        val customWebClasses = when (platform) {
+            "jd" -> listOf(
+                "com.jd.libs.xwin.widget.XWebView",
+                "com.jingdong.sdk.jweb.JDWebView"
+            )
+            "meituan" -> listOf(
+                "com.dianping.titans.widget.TitansWebView",
+                "com.meituan.mtwebkit.MTWebView"
+            )
+            "eleme" -> listOf(
+                "me.ele.component.webcontainer.view.AppUCWebView"
+            )
+            else -> emptyList()
+        }
+        for (clsName in customWebClasses) {
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl)
+                if (cls != null) {
+                    hookWebContainerLoadUrl(platform, cls)
+                }
+            }
+        }
+    }
+
+    private fun hookWebContainerLoadUrl(platform: String, cls: Class<*>) {
         runCatching {
             XposedBridge.hookAllMethods(
-                WebView::class.java,
+                cls,
                 "loadUrl",
                 object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val wv = param.thisObject as? WebView ?: return
-                        val url = param.args.firstOrNull() as? String ?: return
-                        if (!isTakeoutWebUrl(platform, url)) return
-                        wv.post { injectWebSniffer(platform, wv, url, forceNewPort = true) }
-                        wv.postDelayed({ injectWebSniffer(platform, wv, url, forceNewPort = false) }, 850L)
+                        val target = param.thisObject ?: return
+                        val url = param.args?.firstOrNull() as? String ?: return
+                        val onVd = isViewOnVirtualDisplay(target)
+                        if (!isTakeoutWebUrl(platform, url, onVd)) return
+                        startUniversalWebSniffer(platform, target, url, onVd)
                     }
                 }
             )
@@ -225,8 +272,9 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val wv = param.args[0] as? WebView ?: return
                         val url = param.args[1] as? String ?: return
-                        if (isTakeoutWebUrl(platform, url)) {
-                            injectWebSniffer(platform, wv, url, forceNewPort = true)
+                        val onVd = isViewOnVirtualDisplay(wv)
+                        if (isTakeoutWebUrl(platform, url, onVd)) {
+                            startUniversalWebSniffer(platform, wv, url, onVd)
                         }
                     }
                 }
@@ -242,8 +290,9 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val wv = param.args[0] as? WebView ?: return
                         val url = param.args[1] as? String ?: return
-                        if (isTakeoutWebUrl(platform, url)) {
-                            injectWebSniffer(platform, wv, url, forceNewPort = false)
+                        val onVd = isViewOnVirtualDisplay(wv)
+                        if (isTakeoutWebUrl(platform, url, onVd)) {
+                            injectSnifferOnce(platform, wv, url, onVd)
                         }
                     }
                 }
@@ -251,47 +300,112 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun attachPortIfNeeded(platform: String, wv: WebView) {
+    private fun evalJsUniversal(target: Any, js: String, callback: ((String?) -> Unit)? = null) {
+        val cb = ValueCallback<String> { res -> callback?.invoke(res) }
+        if (target is WebView) {
+            runCatching { target.evaluateJavascript(js, cb) }
+            return
+        }
         runCatching {
-            val channel = wv.createWebMessageChannel()
-            if (channel.size >= 2) {
-                val nativePort = channel[0]
-                val jsPort = channel[1]
-                activeWebPorts.put(wv, nativePort)?.let { old -> runCatching { old.close() } }
-                nativePort.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
-                    override fun onMessage(port: WebMessagePort?, message: WebMessage?) {
-                        val data = message?.data ?: return
-                        val idx = data.indexOf(WEB_PACKET_SEP)
-                        if (idx <= 0) return
-                        val u = data.substring(0, idx)
-                        val b = data.substring(idx + WEB_PACKET_SEP.length)
-                        inspectAndForward(platform, b, u)
-                    }
-                })
-                wv.postWebMessage(WebMessage("__WM_XP_INIT__", arrayOf(jsPort)), Uri.parse("*"))
+            XposedHelpers.callMethod(target, "evaluateJavascript", js, cb)
+        }.onFailure {
+            // 部分封装类（如无 ValueCallback 重载）退化为单参调用
+            if (callback == null) {
+                runCatching { XposedHelpers.callMethod(target, "evaluateJavascript", js) }
             }
         }
     }
 
-    private fun injectWebSniffer(platform: String, wv: WebView, url: String, forceNewPort: Boolean) {
-        val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { wv.display?.displayId ?: 0 }.getOrDefault(0)
-        } else 0
-        val onVirtualDisplay = dispId > 0
+    private fun injectSnifferOnce(platform: String, target: Any, url: String, onVirtualDisplay: Boolean) {
         val js = buildWebSnifferJs(platform, onVirtualDisplay, url)
-        runCatching {
-            wv.evaluateJavascript(js) {
-                if (forceNewPort || !activeWebPorts.containsKey(wv)) {
-                    attachPortIfNeeded(platform, wv)
-                } else {
-                    runCatching {
-                        wv.evaluateJavascript("Boolean(window.__WM_XP_CH__&&window.__WM_XP_CH__.port)") { res ->
-                            if (res != "true") attachPortIfNeeded(platform, wv)
+        evalJsUniversal(target, js, null)
+    }
+
+    private fun startUniversalWebSniffer(platform: String, target: Any, url: String, onVirtualDisplay: Boolean) {
+        val view = target as? View ?: return
+        val seqCounter = synchronized(activePollSeq) {
+            activePollSeq.getOrPut(target) { AtomicInteger(0) }
+        }
+        val mySeq = seqCounter.incrementAndGet()
+        val ref = WeakReference(target)
+
+        // 精准命中 DongCore / Chromium 的 commitReceived(~87ms) -> DOMContentLoaded(~448ms) 窗口，确保在首屏搜索/菜单 XHR 发出前挂载钩子
+        val injectDelays = longArrayOf(60L, 180L, 420L, 900L, 1800L, 3000L)
+        for (delayMs in injectDelays) {
+            view.postDelayed({
+                val cur = ref.get() ?: return@postDelayed
+                if (seqCounter.get() != mySeq) return@postDelayed
+                injectSnifferOnce(platform, cur, url, onVirtualDisplay)
+            }, delayMs)
+        }
+
+        val popJs = "(function(){try{var q=window.__WM_XP_Q__;return (q&&q.length)?q.shift():'';}catch(e){return '';}})()"
+        val deadline = System.currentTimeMillis() + if (onVirtualDisplay) 14000L else 10000L
+
+        fun schedulePoll(delayMs: Long) {
+            view.postDelayed({
+                val cur = ref.get() ?: return@postDelayed
+                if (seqCounter.get() != mySeq || System.currentTimeMillis() > deadline) return@postDelayed
+                evalJsUniversal(cur, popJs) { rawVal ->
+                    val decoded = unquoteJsJsonString(rawVal)
+                    if (decoded.isNotEmpty()) {
+                        val idx = decoded.indexOf(WEB_PACKET_SEP)
+                        if (idx > 0) {
+                            val u = decoded.substring(0, idx)
+                            val b = decoded.substring(idx + WEB_PACKET_SEP.length)
+                            inspectAndForward(platform, b, u)
                         }
+                        schedulePoll(80L)
+                    } else {
+                        schedulePoll(360L)
                     }
                 }
+            }, delayMs)
+        }
+        schedulePoll(240L)
+    }
+
+    private fun unquoteJsJsonString(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null" || raw == "\"\"") return ""
+        val s = raw.trim()
+        if (s.length < 2 || s.first() != '"' || s.last() != '"') return ""
+        val sb = StringBuilder(s.length)
+        var i = 1
+        val end = s.length - 1
+        while (i < end) {
+            val c = s[i]
+            if (c == '\\' && i + 1 < end) {
+                when (val n = s[i + 1]) {
+                    '"' -> { sb.append('"'); i += 2 }
+                    '\\' -> { sb.append('\\'); i += 2 }
+                    '/' -> { sb.append('/'); i += 2 }
+                    'n' -> { sb.append('\n'); i += 2 }
+                    'r' -> { sb.append('\r'); i += 2 }
+                    't' -> { sb.append('\t'); i += 2 }
+                    'b' -> { sb.append('\b'); i += 2 }
+                    'f' -> { sb.append('\u000C'); i += 2 }
+                    'u' -> {
+                        if (i + 5 < end) {
+                            val hex = s.substring(i + 2, i + 6)
+                            val code = hex.toIntOrNull(16)
+                            if (code != null) {
+                                sb.append(code.toChar())
+                                i += 6
+                            } else {
+                                sb.append(c); i++
+                            }
+                        } else {
+                            sb.append(c); i++
+                        }
+                    }
+                    else -> { sb.append(n); i += 2 }
+                }
+            } else {
+                sb.append(c)
+                i++
             }
         }
+        return sb.toString()
     }
 
     private fun buildWebSnifferJs(platform: String, onVirtualDisplay: Boolean, pageUrl: String): String {
@@ -299,17 +413,8 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         return """
             (function(){
               try{
-                if(!window.__WM_XP_CH__){
-                  var ch={port:null,pending:[]};
-                  Object.defineProperty(window,'__WM_XP_CH__',{value:ch,enumerable:false,configurable:true,writable:true});
-                  window.addEventListener('message',function(ev){
-                    try{
-                      if(ev&&ev.data==='__WM_XP_INIT__'&&ev.ports&&ev.ports[0]){
-                        ch.port=ev.ports[0];
-                        while(ch.pending.length>0){try{ch.port.postMessage(ch.pending.shift());}catch(e){break;}}
-                      }
-                    }catch(e){}
-                  });
+                if(!window.__WM_XP_Q__){
+                  Object.defineProperty(window,'__WM_XP_Q__',{value:[],enumerable:false,configurable:true,writable:true});
                 }
                 var sendCap=function(u,b){
                   try{
@@ -317,9 +422,8 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     var t=b.trim();
                     if(!(t[0]==='{'||t[0]==='['||/^[a-zA-Z0-9_${'$'}]+\s*\(\s*[\{\[]/.test(t)))return;
                     var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,1500000);
-                    var ch=window.__WM_XP_CH__;
-                    if(ch&&ch.port){ch.port.postMessage(pkt);}
-                    else if(ch&&ch.pending.length<48){ch.pending.push(pkt);}
+                    var q=window.__WM_XP_Q__;
+                    if(q&&q.length<48){q.push(pkt);}
                   }catch(e){}
                 };
                 var matchUrl=function(u){
