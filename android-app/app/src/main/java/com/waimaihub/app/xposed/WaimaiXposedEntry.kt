@@ -306,12 +306,15 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
             runCatching { target.evaluateJavascript(js, cb) }
             return
         }
-        runCatching {
-            XposedHelpers.callMethod(target, "evaluateJavascript", js, cb)
-        }.onFailure {
-            // 部分封装类（如无 ValueCallback 重载）退化为单参调用
-            if (callback == null) {
-                runCatching { XposedHelpers.callMethod(target, "evaluateJavascript", js) }
+        val twoArgOk = runCatching {
+            val m = target.javaClass.getMethod("evaluateJavascript", String::class.java, ValueCallback::class.java)
+            m.invoke(target, js, cb)
+            true
+        }.getOrDefault(false)
+        if (!twoArgOk && callback == null) {
+            runCatching {
+                val m = target.javaClass.getMethod("evaluateJavascript", String::class.java)
+                m.invoke(target, js)
             }
         }
     }
