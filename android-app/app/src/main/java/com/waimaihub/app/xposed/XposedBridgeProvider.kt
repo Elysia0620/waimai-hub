@@ -76,10 +76,36 @@ class XposedBridgeProvider : ContentProvider() {
                 Bundle().apply { putBoolean("ok", true) }
             }
             METHOD_GET_GEO -> {
-                val (la, lo) = XposedStatusBridge.getCurrentGeo(appCtx)
+                var la = extras?.getDouble("lat", 0.0) ?: 0.0
+                var lo = extras?.getDouble("lng", 0.0) ?: 0.0
+                if (la == 0.0 && lo == 0.0 && !arg.isNullOrBlank()) {
+                    val parts = arg.split(",")
+                    if (parts.size == 2) {
+                        la = parts[0].trim().toDoubleOrNull() ?: 0.0
+                        lo = parts[1].trim().toDoubleOrNull() ?: 0.0
+                    }
+                }
+                if (la == 0.0 && lo == 0.0) {
+                    val cur = XposedStatusBridge.getCurrentGeo(appCtx)
+                    la = cur.first
+                    lo = cur.second
+                }
+                val info = if (la != 0.0 || lo != 0.0) {
+                    XposedStatusBridge.ensureJdGeoResolved(appCtx, la, lo)
+                } else {
+                    JdGeoInfo()
+                }
                 Bundle().apply {
-                    putDouble("lat", la)
-                    putDouble("lng", lo)
+                    putDouble("lat", info.lat)
+                    putDouble("lng", info.lng)
+                    putInt("provinceId", info.provinceId)
+                    putString("provinceName", info.provinceName)
+                    putInt("cityId", info.cityId)
+                    putString("cityName", info.cityName)
+                    putInt("countyId", info.countyId)
+                    putString("countyName", info.countyName)
+                    putInt("townId", info.townId)
+                    putString("townName", info.townName)
                 }
             }
             METHOD_PUSH_JSON -> {

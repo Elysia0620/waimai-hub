@@ -117,6 +117,9 @@ object VirtualDisplayCollector {
             ensureCompanionEnabled(appCtx, backend)
             if (lat != 0.0 || lng != 0.0) {
                 XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
+                if (platform == "jd") {
+                    XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+                }
             }
 
             val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 20)
@@ -237,6 +240,12 @@ object VirtualDisplayCollector {
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
             ensureCompanionEnabled(appCtx, backend)
+            if (lat != 0.0 || lng != 0.0) {
+                XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
+                if (platform == "jd") {
+                    XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+                }
+            }
 
             val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 24)
             if (session == null || session.displayId <= 0) {

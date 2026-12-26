@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import android.view.View
 import android.webkit.ValueCallback
 import android.webkit.WebMessage
@@ -23,6 +24,7 @@ import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.net.URLEncoder
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
@@ -30,6 +32,9 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Tier 4 · 内嵌 LSPosed 协议直读模块入口（xposed_init）：
@@ -65,7 +70,30 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         private var cachedGeoLng: Double = 0.0
         @Volatile
         private var cachedGeoAt: Long = 0L
+        @Volatile
+        private var cachedGeoProvId: Int = 0
+        @Volatile
+        private var cachedGeoProvName: String = ""
+        @Volatile
+        private var cachedGeoCityId: Int = 0
+        @Volatile
+        private var cachedGeoCityName: String = ""
+        @Volatile
+        private var cachedGeoCountyId: Int = 0
+        @Volatile
+        private var cachedGeoCountyName: String = ""
+        @Volatile
+        private var cachedGeoTownId: Int = 0
+        @Volatile
+        private var cachedGeoTownName: String = ""
+        @Volatile
+        private var lastVdJdWebView: WeakReference<Any>? = null
+        @Volatile
+        private var lastVdJdAt: Long = 0L
         private const val WEB_PACKET_SEP = "\n__WM_SEP__\n"
+        // 对应 hour.jd.com 前端公开模块 52492 的 AES-128-CBC 坐标封包参数（非用户密钥）
+        private const val JD_GEO_AES_KEY = "8y/B?E(H+MbQeThW"
+        private const val JD_GEO_AES_IV = "hWmZq4t7w!z%C*F)"
         private val dispatcher = Executors.newSingleThreadExecutor { r ->
             Thread(r, "waimaihub-xposed-ipc").apply { isDaemon = true }
         }
@@ -179,6 +207,147 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         //    覆盖标准 android.webkit.WebView + 京东 DongCore (XWebView / JDWebView) + 美团 TitansWebView / MTWebView + 饿了么 AppUCWebView！
         //    采用通用 evaluateJavascript 队列拉取（零 addJavascriptInterface、不依赖 WebMessageChannel），彻底兼容自研内核！
         hookInAppWebViews(platform, cl)
+
+        // 9. 京东虚拟屏专用地址桥 Hook：拦截 JDAddressCacheModule/getAddressCache 与 JDAddressModule/getLocationAddress，
+        //    防止虚拟屏上原生地址桥超时 5 秒后跌入 hour.jd.com 硬编码北京朝阳公园（1-72-55674-0）兜底。
+        if (platform == "jd") {
+            hookJdRouterBridge(cl)
+        }
+    }
+
+    private data class ResolvedJdGeo(
+        val lat: Double,
+        val lng: Double,
+        val provinceId: Int,
+        val provinceName: String,
+        val cityId: Int,
+        val cityName: String,
+        val countyId: Int,
+        val countyName: String,
+        val townId: Int,
+        val townName: String
+    ) {
+        val hasArea: Boolean get() = provinceId > 0 && cityId > 0
+        fun area(sep: String): String = if (hasArea) "$provinceId$sep$cityId$sep$countyId$sep$townId" else ""
+    }
+
+    private fun computeJdGeoAes(lat: Double, lng: Double): String = runCatching {
+        val plain = """{"lat":$lat,"lng":$lng}"""
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            Cipher.ENCRYPT_MODE,
+            SecretKeySpec(JD_GEO_AES_KEY.toByteArray(Charsets.UTF_8), "AES"),
+            IvParameterSpec(JD_GEO_AES_IV.toByteArray(Charsets.UTF_8))
+        )
+        val b64 = Base64.encodeToString(cipher.doFinal(plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        URLEncoder.encode(b64, "UTF-8")
+    }.getOrDefault("")
+
+    private fun reflectField(obj: Any?, name: String): Any? {
+        if (obj == null) return null
+        var c: Class<*>? = obj.javaClass
+        while (c != null && c != Any::class.java) {
+            runCatching {
+                val f = c.getDeclaredField(name)
+                f.isAccessible = true
+                return f.get(obj)
+            }
+            c = c.superclass
+        }
+        return null
+    }
+
+    private fun resolveRouterTargetView(bridgeObj: Any?): Any? {
+        reflectField(bridgeObj, "xWinView")?.let { return it }
+        reflectField(bridgeObj, "webView")?.let { return it }
+        val binder = reflectField(bridgeObj, "webUiBinder")
+        if (binder != null) {
+            runCatching {
+                val m = binder.javaClass.getMethod("getJdWebView")
+                m.invoke(binder)?.let { return it }
+            }
+        }
+        return lastVdJdWebView?.get()
+    }
+
+    private fun hookJdRouterBridge(cl: ClassLoader) {
+        val classes = listOf(
+            "com.jingdong.common.web.javainterface.impl.JDAppUnite",
+            "com.jd.libs.xwin.interfaces.plugin.JDAppUnite2"
+        )
+        for (clsName in classes) {
+            runCatching {
+                val cls = XposedHelpers.findClassIfExists(clsName, cl) ?: return@runCatching
+                val hook = object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val jsonStr = param.args?.firstOrNull() as? String ?: return
+                        if (!jsonStr.contains("JDAddressCacheModule/getAddressCache") &&
+                            !jsonStr.contains("JDAddressModule/getLocationAddress")
+                        ) return
+                        val targetView = resolveRouterTargetView(param.thisObject)
+                        val recentVd = (System.currentTimeMillis() - lastVdJdAt) < 18_000L
+                        if (!isViewOnVirtualDisplay(targetView) && !recentVd) return
+
+                        val reqObj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return
+                        val rawCb = reqObj.optString("callBackName", "").ifBlank {
+                            reqObj.optString("callBackId", "")
+                        }.removePrefix("window.")
+                        if (rawCb.isBlank()) return
+
+                        val geo = resolveGeoForUrl("") ?: return
+                        if (!geo.hasArea) return
+                        val view = (targetView as? View) ?: (lastVdJdWebView?.get() as? View) ?: return
+                        val evalTarget: Any = view
+
+                        val shortAddr = geo.townName.ifBlank { geo.countyName }.ifBlank { geo.cityName }
+                        val detailAddr = (geo.countyName + geo.townName).ifBlank { shortAddr }
+                        val fullAddr = geo.provinceName + geo.cityName + geo.countyName + geo.townName
+                        val respPayload = JSONObject().apply {
+                            put("status", "0")
+                            put("data", JSONObject().apply {
+                                put("provinceId", geo.provinceId)
+                                put("provinceName", geo.provinceName)
+                                put("cityId", geo.cityId)
+                                put("cityName", geo.cityName)
+                                put("countyId", geo.countyId)
+                                put("countyName", geo.countyName)
+                                put("townId", geo.townId)
+                                put("townName", geo.townName)
+                                put("latitude", geo.lat)
+                                put("longitude", geo.lng)
+                                put("lat", geo.lat)
+                                put("lng", geo.lng)
+                                put("latitudeString", geo.lat.toString())
+                                put("longitudeString", geo.lng.toString())
+                                put("addressDetail", detailAddr)
+                                put("shortAddress", shortAddr)
+                                put("shortAddressName", shortAddr)
+                                put("fullAddress", fullAddr)
+                                put("area", geo.area("_"))
+                                put("addressId", 0)
+                            })
+                        }.toString()
+
+                        val cbLit = JSONObject.quote(rawCb)
+                        val respLit = JSONObject.quote(respPayload)
+                        val invokeJs = "(function(){try{var fn=window[$cbLit];if(typeof fn==='function'){fn($respLit);}}catch(e){}})()"
+                        param.result = null
+                        view.post { evalJsUniversal(evalTarget, invokeJs, null) }
+
+                        val diag = JSONObject().apply {
+                            put("bridge", clsName.substringAfterLast('.'))
+                            put("cb", rawCb)
+                            put("area", geo.area("-"))
+                            put("lat", geo.lat)
+                            put("lng", geo.lng)
+                        }.toString()
+                        inspectAndForward("jd", diag, "__DIAG__:ROUTER")
+                    }
+                }
+                XposedBridge.hookAllMethods(cls, "callRouterModuleWithParams", hook)
+                XposedBridge.hookAllMethods(cls, "callSyncRouterModuleWithParams", hook)
+            }
+        }
     }
 
     private fun isTakeoutWebUrl(platform: String, url: String?, onVirtualDisplay: Boolean = false): Boolean {
@@ -265,6 +434,10 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         val target = param.thisObject ?: return
                         val url = param.args?.firstOrNull() as? String ?: return
                         val onVd = isViewOnVirtualDisplay(target)
+                        if (platform == "jd" && (onVd || url.contains("_wmlat="))) {
+                            lastVdJdWebView = WeakReference(target)
+                            lastVdJdAt = System.currentTimeMillis()
+                        }
                         if (!isTakeoutWebUrl(platform, url, onVd)) return
                         startUniversalWebSniffer(platform, target, url, onVd)
                     }
@@ -427,32 +600,66 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         return sb.toString()
     }
 
-    private fun parseHashGeo(url: String): Pair<Double, Double>? {
+    private fun resolveGeoForUrl(url: String): ResolvedJdGeo? {
         val latM = Regex("""_wmlat=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
         val lngM = Regex("""_wmlng=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-        if (latM != null && lngM != null && (latM != 0.0 || lngM != 0.0)) {
-            cachedGeoLat = latM
-            cachedGeoLng = lngM
-            cachedGeoAt = System.currentTimeMillis()
-            return latM to lngM
-        }
         val now = System.currentTimeMillis()
-        if ((cachedGeoLat != 0.0 || cachedGeoLng != 0.0) && now - cachedGeoAt < 15_000L) {
-            return cachedGeoLat to cachedGeoLng
+        val hasFreshArea = cachedGeoProvId > 0 && cachedGeoCityId > 0 && (now - cachedGeoAt < 30_000L)
+        if (latM != null && lngM != null && (latM != 0.0 || lngM != 0.0)) {
+            val sameCoord = kotlin.math.abs(latM - cachedGeoLat) < 0.001 && kotlin.math.abs(lngM - cachedGeoLng) < 0.001
+            if (sameCoord && hasFreshArea) {
+                return ResolvedJdGeo(
+                    lat = latM, lng = lngM,
+                    provinceId = cachedGeoProvId, provinceName = cachedGeoProvName,
+                    cityId = cachedGeoCityId, cityName = cachedGeoCityName,
+                    countyId = cachedGeoCountyId, countyName = cachedGeoCountyName,
+                    townId = cachedGeoTownId, townName = cachedGeoTownName
+                )
+            }
+        } else if ((cachedGeoLat != 0.0 || cachedGeoLng != 0.0) && hasFreshArea) {
+            return ResolvedJdGeo(
+                lat = cachedGeoLat, lng = cachedGeoLng,
+                provinceId = cachedGeoProvId, provinceName = cachedGeoProvName,
+                cityId = cachedGeoCityId, cityName = cachedGeoCityName,
+                countyId = cachedGeoCountyId, countyName = cachedGeoCountyName,
+                townId = cachedGeoTownId, townName = cachedGeoTownName
+            )
         }
+
         val ctx = appRef.get()
         if (ctx != null) {
+            val arg = if (latM != null && lngM != null && (latM != 0.0 || lngM != 0.0)) "$latM,$lngM" else null
             val b = runCatching {
-                ctx.contentResolver.call(BRIDGE_URI, XposedBridgeProvider.METHOD_GET_GEO, null, null)
+                ctx.contentResolver.call(BRIDGE_URI, XposedBridgeProvider.METHOD_GET_GEO, arg, null)
             }.getOrNull()
-            val la = b?.getDouble("lat", 0.0) ?: 0.0
-            val lo = b?.getDouble("lng", 0.0) ?: 0.0
+            val la = latM ?: (b?.getDouble("lat", 0.0) ?: 0.0)
+            val lo = lngM ?: (b?.getDouble("lng", 0.0) ?: 0.0)
             if (la != 0.0 || lo != 0.0) {
                 cachedGeoLat = la
                 cachedGeoLng = lo
+                cachedGeoProvId = b?.getInt("provinceId", 0) ?: cachedGeoProvId
+                cachedGeoProvName = b?.getString("provinceName").orEmpty().ifBlank { cachedGeoProvName }
+                cachedGeoCityId = b?.getInt("cityId", 0) ?: cachedGeoCityId
+                cachedGeoCityName = b?.getString("cityName").orEmpty().ifBlank { cachedGeoCityName }
+                cachedGeoCountyId = b?.getInt("countyId", 0) ?: cachedGeoCountyId
+                cachedGeoCountyName = b?.getString("countyName").orEmpty().ifBlank { cachedGeoCountyName }
+                cachedGeoTownId = b?.getInt("townId", 0) ?: cachedGeoTownId
+                cachedGeoTownName = b?.getString("townName").orEmpty().ifBlank { cachedGeoTownName }
                 cachedGeoAt = now
-                return la to lo
+                return ResolvedJdGeo(
+                    lat = la, lng = lo,
+                    provinceId = cachedGeoProvId, provinceName = cachedGeoProvName,
+                    cityId = cachedGeoCityId, cityName = cachedGeoCityName,
+                    countyId = cachedGeoCountyId, countyName = cachedGeoCountyName,
+                    townId = cachedGeoTownId, townName = cachedGeoTownName
+                )
             }
+        }
+        if (latM != null && lngM != null && (latM != 0.0 || lngM != 0.0)) {
+            cachedGeoLat = latM
+            cachedGeoLng = lngM
+            cachedGeoAt = now
+            return ResolvedJdGeo(latM, lngM, cachedGeoProvId, cachedGeoProvName, cachedGeoCityId, cachedGeoCityName, cachedGeoCountyId, cachedGeoCountyName, cachedGeoTownId, cachedGeoTownName)
         }
         return null
     }
@@ -460,11 +667,21 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     private fun buildWebSnifferJs(platform: String, onVirtualDisplay: Boolean, pageUrl: String): String {
         val fromWmVd = onVirtualDisplay || pageUrl.contains("_wmlat=")
         val autoStepJd = platform == "jd" && fromWmVd && pageUrl.contains("msstore", ignoreCase = true)
-        val geo = if (fromWmVd) parseHashGeo(pageUrl) else null
-        val wmLat = geo?.first ?: 0.0
-        val wmLng = geo?.second ?: 0.0
+        val geo = if (fromWmVd) resolveGeoForUrl(pageUrl) else null
+        val wmLat = geo?.lat ?: 0.0
+        val wmLng = geo?.lng ?: 0.0
         val enableGeoSync = fromWmVd && wmLat != 0.0 && wmLng != 0.0
         val userInBeijing = wmLat in 39.4..40.6 && wmLng in 115.7..117.2
+        val wmGeoAes = if (enableGeoSync && platform == "jd") computeJdGeoAes(wmLat, wmLng) else ""
+        val wmAreaDash = if (geo != null && geo.hasArea) geo.area("-") else ""
+        val wmAreaUnder = if (geo != null && geo.hasArea) geo.area("_") else ""
+        val wmAreaComma = if (geo != null && geo.hasArea) geo.area(",") else ""
+        val wmProvId = geo?.provinceId ?: 0
+        val wmCityId = geo?.cityId ?: 0
+        val wmCountyId = geo?.countyId ?: 0
+        val wmTownId = geo?.townId ?: 0
+        val wmProvLit = JSONObject.quote(geo?.provinceName.orEmpty())
+        val wmCityLit = JSONObject.quote(geo?.cityName.orEmpty())
         return """
             (function(){
               try{
@@ -523,11 +740,22 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                       }
                     }catch(e){}
                     var origStr=JSON.stringify;
+                    var wmGeoAes='$wmGeoAes';
+                    var wmAreaDash='$wmAreaDash', wmAreaUnder='$wmAreaUnder', wmAreaComma='$wmAreaComma';
+                    var wmProvId=$wmProvId, wmCityId=$wmCityId, wmCountyId=$wmCountyId, wmTownId=$wmTownId;
+                    var wmProvName=$wmProvLit, wmCityName=$wmCityLit;
                     var latKeys=['latitude','lat','userLat','geoLat','lbsLat'];
                     var lngKeys=['longitude','lng','lon','userLng','geoLng','lbsLng'];
                     var isBj=function(la,lo){var a=Number(la),o=Number(lo);return isFinite(a)&&isFinite(o)&&a>39.4&&a<40.6&&o>115.7&&o<117.2;};
                     var isEmptyC=function(v){return v===null||v===undefined||v===''||Number(v)===0;};
-                    var isBjArea=function(v){return typeof v==='string' && /^1[-_]72/.test(v);};
+                    var isBjArea=function(v){return typeof v==='string' && /^1[-_,]72/.test(v);};
+                    var fmtArea=function(orig){
+                      if(!wmAreaDash)return orig;
+                      var s=String(orig||'');
+                      if(s.indexOf('_')>=0)return wmAreaUnder;
+                      if(s.indexOf(',')>=0)return wmAreaComma;
+                      return wmAreaDash;
+                    };
                     var patchObj=function(obj,d){
                       if(!obj||typeof obj!=='object'||Array.isArray(obj)||d>4)return obj;
                       var laK=null,loK=null;
@@ -538,18 +766,22 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         cp=Object.assign({},obj);
                         cp[laK]=typeof obj[laK]==='string'?String(wmLat):wmLat;
                         cp[loK]=typeof obj[loK]==='string'?String(wmLng):wmLng;
-                        if('geo' in cp)delete cp.geo;
-                        if('area' in cp && isBjArea(cp.area))delete cp.area;
-                        if('posAreaId' in cp && isBjArea(cp.posAreaId))delete cp.posAreaId;
-                        if('areaCode' in cp && isBjArea(cp.areaCode))delete cp.areaCode;
-                        if('cityName' in cp && /北京/.test(String(cp.cityName)))cp.cityName='';
-                        if('city' in cp && /北京/.test(String(cp.city)))cp.city='';
-                        if('cityId' in cp && (String(cp.cityId)==='1'||String(cp.cityId)==='72'))delete cp.cityId;
-                        if('addressId' in cp)delete cp.addressId;
-                      } else if(('area' in obj && isBjArea(obj.area)) || ('posAreaId' in obj && isBjArea(obj.posAreaId))){
+                        if('geo' in cp && wmGeoAes)cp.geo=wmGeoAes;
+                        if('area' in cp && isBjArea(cp.area) && wmAreaDash)cp.area=fmtArea(cp.area);
+                        if('posAreaId' in cp && isBjArea(cp.posAreaId) && wmAreaDash)cp.posAreaId=fmtArea(cp.posAreaId);
+                        if('areaCode' in cp && isBjArea(cp.areaCode) && wmAreaDash)cp.areaCode=fmtArea(cp.areaCode);
+                        if('provinceId' in cp && String(cp.provinceId)==='1' && wmProvId>0)cp.provinceId=typeof cp.provinceId==='string'?String(wmProvId):wmProvId;
+                        if('cityId' in cp && String(cp.cityId)==='72' && wmCityId>0)cp.cityId=typeof cp.cityId==='string'?String(wmCityId):wmCityId;
+                        if('countyId' in cp && String(cp.countyId)==='55674' && wmCountyId>0)cp.countyId=typeof cp.countyId==='string'?String(wmCountyId):wmCountyId;
+                        if('townId' in cp && wmTownId>0)cp.townId=typeof cp.townId==='string'?String(wmTownId):wmTownId;
+                        if('provinceName' in cp && /北京/.test(String(cp.provinceName)) && wmProvName)cp.provinceName=wmProvName;
+                        if('cityName' in cp && /北京|朝阳/.test(String(cp.cityName)) && wmCityName)cp.cityName=wmCityName;
+                        if('city' in cp && /北京|朝阳/.test(String(cp.city)) && wmCityName)cp.city=wmCityName;
+                        if('addressId' in cp && (String(cp.addressId)==='0'||String(cp.addressId)==='4551928385'))delete cp.addressId;
+                      } else if((('area' in obj && isBjArea(obj.area)) || ('posAreaId' in obj && isBjArea(obj.posAreaId))) && wmAreaDash){
                         cp=Object.assign({},obj);
-                        if('area' in cp && isBjArea(cp.area))delete cp.area;
-                        if('posAreaId' in cp && isBjArea(cp.posAreaId))delete cp.posAreaId;
+                        if('area' in cp && isBjArea(cp.area))cp.area=fmtArea(cp.area);
+                        if('posAreaId' in cp && isBjArea(cp.posAreaId))cp.posAreaId=fmtArea(cp.posAreaId);
                       }
                       var src=cp||obj;
                       var ks=Object.keys(src);
