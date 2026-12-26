@@ -47,8 +47,13 @@ class OffscreenWebViewPool(private val context: Context) {
         )
     }
 
+    private data class PendingAction(
+        val platform: String,
+        val deferred: CompletableDeferred<String>
+    )
+
     private val webViews = ConcurrentHashMap<String, WebView>()
-    private val pending = ConcurrentHashMap<String, CompletableDeferred<String>>()
+    private val pending = ConcurrentHashMap<String, PendingAction>()
     private val _capturedEvents = MutableSharedFlow<CapturedApiEvent>(replay = 24, extraBufferCapacity = 128)
     val capturedEvents: SharedFlow<CapturedApiEvent> = _capturedEvents
 
@@ -78,7 +83,7 @@ class OffscreenWebViewPool(private val context: Context) {
     inner class AndroidJsBridge(private val platform: String) {
         @JavascriptInterface
         fun onBridgeResult(reqId: String, resultJson: String) {
-            pending.remove(reqId)?.complete(resultJson)
+            pending.remove(reqId)?.deferred?.complete(resultJson)
         }
 
         @JavascriptInterface
@@ -153,6 +158,14 @@ class OffscreenWebViewPool(private val context: Context) {
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
+                        val u = url.orEmpty()
+                        if (isRiskUrl(platform, u)) {
+                            Log.d(TAG, "[$platform] risk page detected, fail-fast pending actions: ${u.take(100)}")
+                            failFastPending(platform, riskHit = true, loginHit = false, blockedUrl = u)
+                        } else if (isLoginUrl(platform, u)) {
+                            Log.d(TAG, "[$platform] login page detected, fail-fast pending actions: ${u.take(100)}")
+                            failFastPending(platform, riskHit = false, loginHit = true, blockedUrl = u)
+                        }
                         view?.evaluateJavascript(
                             "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
                             null
@@ -175,11 +188,17 @@ class OffscreenWebViewPool(private val context: Context) {
         }
     }
 
-    /**
-     * 检测指定平台 WebView 当前是否停留在风控/合规校验/滑块验证页
-     */
-    suspend fun isRiskPage(platform: String): Boolean {
-        val url = getCurrentUrl(platform).lowercase()
+    private fun failFastPending(platform: String, riskHit: Boolean, loginHit: Boolean, blockedUrl: String) {
+        val safeUrl = blockedUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+        val err = if (riskHit) "risk_blocked" else "login_required"
+        val payload = """{"ok":false,"data":{"riskHit":$riskHit,"loginHit":$loginHit,"blockedUrl":"$safeUrl"},"error":"$err"}"""
+        pending.entries.filter { it.value.platform == platform }.forEach { entry ->
+            pending.remove(entry.key)?.deferred?.complete(payload)
+        }
+    }
+
+    private fun isRiskUrl(platform: String, rawUrl: String): Boolean {
+        val url = rawUrl.lowercase()
         if (url.isBlank() || url == "about:blank") return false
         return when (platform) {
             "jd" -> url.contains("risk_handler") ||
@@ -187,8 +206,9 @@ class OffscreenWebViewPool(private val context: Context) {
                 url.contains("captcha.jd.com") ||
                 url.contains("aq.jd.com")
             "meituan" -> url.contains("verify.meituan.com") ||
-                (url.contains("yoda") && url.contains("verify")) ||
-                url.contains("sec_verify")
+                (url.contains("yoda") && (url.contains("verify") || url.contains("slider") || url.contains("captcha"))) ||
+                url.contains("sec_verify") ||
+                url.contains("meituan.com/v2/ext_api/page_data")
             "eleme" -> url.contains("baxia") ||
                 url.contains("_____tmd_____") ||
                 url.contains("punish") ||
@@ -197,11 +217,8 @@ class OffscreenWebViewPool(private val context: Context) {
         }
     }
 
-    /**
-     * 检测指定平台 WebView 当前是否停留在登录/注册页（与风控滑块严格区分）
-     */
-    suspend fun isLoginPage(platform: String): Boolean {
-        val url = getCurrentUrl(platform).lowercase()
+    private fun isLoginUrl(platform: String, rawUrl: String): Boolean {
+        val url = rawUrl.lowercase()
         if (url.isBlank() || url == "about:blank") return false
         return when (platform) {
             "jd" -> url.contains("plogin.m.jd.com") ||
@@ -217,6 +234,16 @@ class OffscreenWebViewPool(private val context: Context) {
             else -> false
         }
     }
+
+    /**
+     * 检测指定平台 WebView 当前是否停留在风控/合规校验/滑块验证页
+     */
+    suspend fun isRiskPage(platform: String): Boolean = isRiskUrl(platform, getCurrentUrl(platform))
+
+    /**
+     * 检测指定平台 WebView 当前是否停留在登录/注册页（与风控滑块严格区分）
+     */
+    suspend fun isLoginPage(platform: String): Boolean = isLoginUrl(platform, getCurrentUrl(platform))
 
     suspend fun isBlockedPage(platform: String): Boolean = isRiskPage(platform) || isLoginPage(platform)
 
@@ -287,7 +314,7 @@ class OffscreenWebViewPool(private val context: Context) {
     ): String {
         val reqId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<String>()
-        pending[reqId] = deferred
+        pending[reqId] = PendingAction(platform, deferred)
 
         withContext(Dispatchers.Main) {
             val wv = getOrCreate(platform)
@@ -300,7 +327,11 @@ class OffscreenWebViewPool(private val context: Context) {
             wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
         }
 
-        return withTimeout(timeoutMs) { deferred.await() }
+        return try {
+            withTimeout(timeoutMs) { deferred.await() }
+        } finally {
+            pending.remove(reqId)
+        }
     }
 
     fun destroyAll() {

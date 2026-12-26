@@ -480,28 +480,45 @@ class LocalWebViewEngine(
                             var full: PlatformParsers.FullMenuParseResult? = null
                             var failReason = ""
                             var mtRiskHit = false
+                            var mtLoginHit = false
                             if (pool.isLoginPage("meituan")) {
+                                mtLoginHit = true
                                 failReason = "美团尚未登录"
                             } else if (pool.isRiskPage("meituan")) {
                                 mtRiskHit = true
                             } else {
                                 repeat(2) { attempt ->
-                                    if (!mtRiskHit && (full == null || full!!.dishes.size < 5)) {
-                                        if (attempt > 0) delay(1200L)
+                                    if (!mtRiskHit && !mtLoginHit && (full == null || full!!.dishes.size < 5)) {
+                                        if (attempt > 0) {
+                                            if (pool.isRiskPage("meituan")) {
+                                                mtRiskHit = true
+                                                return@repeat
+                                            }
+                                            if (pool.isLoginPage("meituan")) {
+                                                mtLoginHit = true
+                                                return@repeat
+                                            }
+                                            delay(900L)
+                                        }
                                         val raw = runCatching {
-                                            pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 35000L)
+                                            pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 20000L)
                                         }.getOrElse { e ->
                                             failReason = e.message ?: "调用超时"
                                             null
                                         }
-                                        if (raw != null && (raw.contains("verify.meituan.com") || raw.contains("yoda") || raw.contains("\"riskHit\":true"))) {
+                                        if (raw != null && (raw.contains("verify.meituan.com") || raw.contains("yoda") || raw.contains("\"riskHit\":true") || raw.contains("risk_blocked"))) {
                                             mtRiskHit = true
                                         }
-                                        val parsed = raw?.let { runCatching { PlatformParsers.parseMeituanFullMenu(it) }.getOrNull() }
-                                        if (parsed != null && parsed.dishes.size >= 5) {
-                                            full = parsed
-                                        } else {
-                                            failReason = parsed?.notes?.firstOrNull() ?: failReason.ifBlank { "整店菜单响应为空" }
+                                        if (raw != null && (raw.contains("\"loginHit\":true") || raw.contains("login_required"))) {
+                                            mtLoginHit = true
+                                        }
+                                        if (!mtRiskHit && !mtLoginHit && raw != null) {
+                                            val parsed = runCatching { PlatformParsers.parseMeituanFullMenu(raw) }.getOrNull()
+                                            if (parsed != null && parsed.dishes.size >= 5) {
+                                                full = parsed
+                                            } else {
+                                                failReason = parsed?.notes?.firstOrNull() ?: failReason.ifBlank { "整店菜单响应为空" }
+                                            }
                                         }
                                     }
                                 }
@@ -515,18 +532,27 @@ class LocalWebViewEngine(
                                 if (mtRiskHit) {
                                     pNotes.add("美团部分后续分类触发限流，已保留已抓取的 ${okFull.dishes.size} 项商品")
                                 }
+                                val joinedPoiDiscounts = okFull.poiDiscountTexts.joinToString(" ")
+                                val extraFr = PlatformParsers.parseFullReductionsFromText(joinedPoiDiscounts)
+                                val extraCp = PlatformParsers.parseCouponsFromText(joinedPoiDiscounts)
+                                val mergedFr = (cached.fullReductions + extraFr).distinctBy { "${it.threshold}_${it.discount}" }.sortedBy { it.threshold }
+                                val mergedCp = (cached.coupons + extraCp).distinctBy { "${it.threshold}_${it.discount}" }
+                                val mergedTags = (cached.promoTags + okFull.poiDiscountTexts.filter { it.length <= 18 }).distinct().take(8)
                                 val updatedShop = cached.copy(
                                     minOrderPrice = okFull.poiMinOrder?.takeIf { v -> v > 0 } ?: cached.minOrderPrice,
                                     baseDeliveryFee = okFull.poiShippingFee ?: cached.baseDeliveryFee,
-                                    originalDeliveryFee = maxOf(cached.originalDeliveryFee, okFull.poiShippingFee ?: cached.baseDeliveryFee)
+                                    originalDeliveryFee = maxOf(cached.originalDeliveryFee, okFull.poiShippingFee ?: cached.baseDeliveryFee),
+                                    fullReductions = mergedFr,
+                                    coupons = mergedCp,
+                                    promoTags = mergedTags
                                 )
                                 shopCache[cKey] = updatedShop
                                 menuPlatformCache[cKey] = CachedPlatformMenu(okFull.dishes, okFull.notes, System.currentTimeMillis())
-                            } else if (pool.isLoginPage("meituan")) {
-                                pNotes.add("美团尚未登录：点「去登录」登录后返回即可自动补拉美团菜单")
+                            } else if (mtLoginHit || pool.isLoginPage("meituan")) {
+                                pNotes.add("美团尚未登录：点「去美团登录」登录后返回即可自动补拉美团菜单")
                             } else if (mtRiskHit || pool.isRiskPage("meituan")) {
                                 markRiskCooldown("meituan")
-                                pNotes.add("美团需要安全滑块验证：点「去验证」完成验证后点「完成并返回」即可补拉美团菜单")
+                                pNotes.add("美团需要安全滑块验证：点「去美团验证」完成滑块后点「完成并返回」即可补齐美团整店菜单")
                             } else {
                                 pNotes.add("美团整店菜单暂未完整返回（$failReason），已先用预览热销菜兜底；点全网比价会自动补查所选单品")
                             }

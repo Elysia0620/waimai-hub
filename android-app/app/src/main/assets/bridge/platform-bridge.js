@@ -67,6 +67,18 @@
         if (!text || text.length < 15) return;
         const t = text.trim();
         if (!(t.startsWith('{') || t.startsWith('[') || /^[a-zA-Z0-9_$]+\s*\(\s*[\{\[]/.test(t))) return;
+        if (/openh5\/v2\/poi\/food/i.test(String(url)) && Number(status) === 200 && t.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(t);
+            if (parsed && parsed.code === 0 && parsed.data) {
+              setHiddenFlag('__WAIMAI_MT_FOOD_CACHE__', {
+                href: String(location.href || ''),
+                ts: Date.now(),
+                json: parsed
+              });
+            }
+          } catch (e) {}
+        }
         if (window.WaimaiAndroidBridge && window.WaimaiAndroidBridge.onApiCaptured) {
           window.WaimaiAndroidBridge.onApiCaptured(String(url), Number(status) || 200, t.slice(0, 1500000));
         }
@@ -561,9 +573,19 @@
       wm_longitude: Math.round((Number(lng) || 121.473701) * 1000000)
     };
 
-    const shell = await wmPostForm('/openh5/v2/poi/food', Object.assign({}, baseParams, {
-      geoType: 2, product_spu_id: -1, source: ''
-    }), 12000);
+    // 优先复用门店页原生刚加载好的 openh5/v2/poi/food 响应，避免重复请求触发美团滑块
+    let shell = null;
+    try {
+      const cached = window.__WAIMAI_MT_FOOD_CACHE__;
+      if (cached && cached.json && (Date.now() - cached.ts) < 15000 && (!poiStr || String(cached.href || '').includes(poiStr) || String(location.href || '').includes(poiStr))) {
+        shell = { status: 200, json: cached.json, err: null };
+      }
+    } catch (e) {}
+    if (!shell) {
+      shell = await wmPostForm('/openh5/v2/poi/food', Object.assign({}, baseParams, {
+        geoType: 2, product_spu_id: -1, source: ''
+      }), 10000);
+    }
 
     const shellRisk = shell.status === 403 || (shell.sample && /verify\.meituan|yoda/i.test(shell.sample)) ||
       (shell.json && (shell.json.code === 406 || String(shell.json.msg || '').includes('验证')));

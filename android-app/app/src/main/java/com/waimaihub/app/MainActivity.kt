@@ -1297,17 +1297,22 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                         // 状态与菜单诊断轻条（折叠，不霸屏）
                         if (statusMsg.isNotBlank() || menuNotes.isNotEmpty()) {
                             item {
-                                val menuActionPlat = when {
-                                    menuNotes.any { it.contains("京东尚未登录") || it.contains("京东需要安全滑块验证") } -> "jd"
-                                    menuNotes.any { it.contains("美团尚未登录") || it.contains("美团需要安全滑块验证") } -> "meituan"
-                                    menuNotes.any { it.contains("饿了么尚未登录") || it.contains("饿了么需要安全滑块验证") } -> "eleme"
-                                    else -> null
+                                val menuActionEntries = buildList<Triple<String, String, String>> {
+                                    listOf("meituan" to "美团", "eleme" to "饿了么", "jd" to "京东").forEach { (code, cn) ->
+                                        val note = menuNotes.firstOrNull {
+                                            it.contains("${cn}尚未登录") || it.contains("${cn}需要安全滑块验证")
+                                        }
+                                        if (note != null) {
+                                            val label = if (note.contains("尚未登录")) "去${cn}登录" else "去${cn}验证"
+                                            add(Triple(code, label, note))
+                                        }
+                                    }
                                 }
-                                val menuPartialWarn = menuNotes.firstOrNull {
+                                val primaryAction = menuActionEntries.firstOrNull()
+                                val menuPartialWarn = primaryAction?.third ?: menuNotes.firstOrNull {
                                     it.contains("暂未完整返回") || it.contains("暂未抓到完整") || it.contains("限流") || it.contains("回退")
                                 }
-                                val menuActionLabel = if (menuNotes.any { it.contains("尚未登录") }) "去登录" else "去验证"
-                                val hasMenuRisk = menuActionPlat != null || menuPartialWarn != null
+                                val hasMenuRisk = primaryAction != null || menuPartialWarn != null
                                 Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1337,15 +1342,15 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f)
                                             )
-                                            if (menuActionPlat != null) {
+                                            if (primaryAction != null) {
                                                 Text(
-                                                    text = menuActionLabel,
+                                                    text = primaryAction.second,
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.Bold,
                                                     color = WaimaiColors.BrandOrange,
                                                     modifier = Modifier
                                                         .padding(start = 8.dp)
-                                                        .clickable { openPlatformDialog(menuActionPlat) }
+                                                        .clickable { openPlatformDialog(primaryAction.first) }
                                                 )
                                             } else if (menuPartialWarn != null && !busy) {
                                                 Text(
