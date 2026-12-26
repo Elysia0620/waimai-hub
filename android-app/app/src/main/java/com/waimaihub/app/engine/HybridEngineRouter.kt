@@ -4,6 +4,7 @@ import android.util.Log
 import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.model.*
 import com.waimaihub.app.privileged.ChannelCapabilityManager
+import com.waimaihub.app.privileged.ChannelPreferenceStore
 import com.waimaihub.app.privileged.ChannelTier
 import com.waimaihub.app.privileged.VirtualDisplayCollector
 import com.waimaihub.app.webview.OffscreenWebViewPool
@@ -179,6 +180,11 @@ class LocalWebViewEngine(
             val note = "${platformCn(platform)}命中 LSPosed/官方伴侣缓存（${existingSnap.dishes.size} 项，0风控）"
             pNotes.add(note)
             return true to existingSnap.dishes
+        }
+
+        // 仅当用户在通道中心显式开启「进店自动无头虚拟屏」时才自动拉起后台虚拟屏（默认关闭，防魔改 ROM 电源管理假死）
+        if (!ChannelPreferenceStore.isAutoVdOnMenuEnabled(pool.appContext)) {
+            return false to emptyList()
         }
 
         val res = VirtualDisplayCollector.collectShopInBackground(

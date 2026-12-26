@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.waimaihub.app.privileged.ChannelCapabilities
+import com.waimaihub.app.privileged.ChannelPreferenceStore
 import com.waimaihub.app.privileged.ChannelTier
 import com.waimaihub.app.privileged.WirelessAdbManager
 import com.waimaihub.app.ui.theme.WaimaiColors
@@ -316,6 +317,35 @@ fun ChannelCenterDialog(
                     actionLabel = if (caps.shizukuRunning && !caps.shizukuAuthorized) "授权 Shizuku" else null,
                     onAction = if (caps.shizukuRunning && !caps.shizukuAuthorized) onRequestShizuku else null
                 )
+
+                // 进店自动后台无头虚拟屏开关（防部分魔改 ROM 显示电源冲突，默认关闭，按需开启）
+                var autoVdOnMenu by remember { mutableStateOf(ChannelPreferenceStore.isAutoVdOnMenuEnabled(context)) }
+                Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("进店自动走无头虚拟屏（实验性）", style = MaterialTheme.typography.titleSmall)
+                            Switch(
+                                checked = autoVdOnMenu,
+                                onCheckedChange = {
+                                    autoVdOnMenu = it
+                                    ChannelPreferenceStore.setAutoVdOnMenuEnabled(context, it)
+                                }
+                            )
+                        }
+                        Text(
+                            text = "默认关闭以兼容红魔等深度定制 ROM（平时优先复用 LSPosed 直读与低频隐身 H5，遇风控再点「官方App抄价」）。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = WaimaiColors.TextSecondary
+                        )
+                    }
+                }
 
                 // 开机自动恢复 ADB
                 Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {

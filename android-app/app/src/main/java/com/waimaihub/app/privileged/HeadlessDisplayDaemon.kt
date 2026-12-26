@@ -33,7 +33,17 @@ object HeadlessDisplayDaemon {
         val width = args.getOrNull(0)?.toIntOrNull()?.coerceIn(720, 1440) ?: 1080
         val height = args.getOrNull(1)?.toIntOrNull()?.coerceIn(1280, 3200) ?: 2340
         val dpi = args.getOrNull(2)?.toIntOrNull()?.coerceIn(240, 600) ?: 420
-        val maxLifeSec = args.getOrNull(3)?.toLongOrNull()?.coerceIn(5L, 60L) ?: 35L
+        val maxLifeSec = args.getOrNull(3)?.toLongOrNull()?.coerceIn(3L, 25L) ?: 18L
+
+        // 硬性看门狗守护线程：无论 Binder 线程是否残留，超时必强制释放退出，绝不卡死任何 ROM 的电源/显示管理
+        var vdRef: VirtualDisplay? = null
+        var readerRef: ImageReader? = null
+        Thread({
+            runCatching { Thread.sleep((maxLifeSec + 2L) * 1000L) }
+            runCatching { vdRef?.release() }
+            runCatching { readerRef?.close() }
+            kotlin.system.exitProcess(0)
+        }, "vd-watchdog").apply { isDaemon = true }.start()
 
         @Suppress("DEPRECATION")
         if (Looper.myLooper() == null) {
@@ -41,6 +51,7 @@ object HeadlessDisplayDaemon {
         }
 
         val imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        readerRef = imageReader
         imageReader.setOnImageAvailableListener({ reader ->
             runCatching { reader.acquireLatestImage()?.close() }
         }, null)
@@ -48,6 +59,7 @@ object HeadlessDisplayDaemon {
         var vd: VirtualDisplay? = null
         try {
             vd = createHeadlessVirtualDisplay(width, height, dpi, imageReader.surface)
+            vdRef = vd
             val displayId = vd?.display?.displayId ?: -1
             if (displayId <= 0) {
                 println("VD_ERR=invalid_display_id:$displayId")
@@ -73,6 +85,8 @@ object HeadlessDisplayDaemon {
         } finally {
             runCatching { vd?.release() }
             runCatching { imageReader.close() }
+            // 必须显式退出进程，防止 ActivityThread/Binder 非守护线程挂住 app_process64 导致虚拟屏残留
+            kotlin.system.exitProcess(0)
         }
     }
 
@@ -82,39 +96,14 @@ object HeadlessDisplayDaemon {
         dpi: Int,
         surface: Surface
     ): VirtualDisplay? {
-        val fullFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
-            VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-            VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-            VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT or
-            VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
-            VIRTUAL_DISPLAY_FLAG_TRUSTED or
-            VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP or
-            VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED
-
-        val fallbackFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
+        // 严禁使用 OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED（在 RedMagicOS/部分 Android 17 ROM 上会与主屏电源控制器冲突导致假死）
+        val safeFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
             VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
             VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
             VIRTUAL_DISPLAY_FLAG_TRUSTED
 
-        // 1. 优先尝试 Android 12~17 VirtualDisplayConfig + DisplayManagerGlobal（最稳且支持 OWN_DISPLAY_GROUP + TRUSTED）
-        for (flags in listOf(fullFlags, fallbackFlags)) {
-            val created = tryCreateViaDisplayManagerGlobal(width, height, dpi, surface, flags)
-            if (created != null && created.display.displayId > 0) return created
-        }
-
-        // 2. 备用：DisplayManager.createVirtualDisplay(String, int, int, int, Surface) 隐藏静态方法
-        val staticVd = runCatching {
-            val m = DisplayManager::class.java.getMethod(
-                "createVirtualDisplay",
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Surface::class.java
-            )
-            m.invoke(null, "WaimaiHubHeadless", width, height, 0, surface) as? VirtualDisplay
-        }.getOrNull()
-        if (staticVd != null && staticVd.display.displayId > 0) return staticVd
+        val created = tryCreateViaDisplayManagerGlobal(width, height, dpi, surface, safeFlags)
+        if (created != null && created.display.displayId > 0) return created
 
         return null
     }

@@ -88,6 +88,7 @@ object ChannelPreferenceStore {
     private const val KEY_MODE = "channel_selected_mode"
     private const val KEY_BOOT_RECOVER = "boot_auto_recover"
     private const val KEY_VD_FALLBACK_MAIN = "vd_fallback_main"
+    private const val KEY_AUTO_VD_ON_MENU = "auto_vd_on_menu"
 
     fun getSelectedMode(context: Context): String {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -117,5 +118,20 @@ object ChannelPreferenceStore {
     fun isVdFallbackMainEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_VD_FALLBACK_MAIN, false)
+    }
+
+    /**
+     * 进店自动启动后台无头虚拟屏（默认关闭以防部分第三方魔改 ROM 电源管理冲突；用户可在五档通道中心手动开启，或仅在点「官方App抄价」时按需触发）。
+     */
+    fun isAutoVdOnMenuEnabled(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_VD_ON_MENU, false)
+    }
+
+    fun setAutoVdOnMenuEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_VD_ON_MENU, enabled)
+            .apply()
     }
 }
