@@ -297,9 +297,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun OffscreenWebViewHost(
     webViewPool: OffscreenWebViewPool,
-    foregroundPlatform: String?
+    foregroundPlatform: String?,
+    enabledPlatforms: Set<String>
 ) {
-    // 独立 Composable，绝不随购物车/筛选/列表滚动重组；后台 2.5s 自动 onPause 冻结零 GPU 抢占
+    // 独立 Composable，绝不随购物车/筛选/列表滚动重组；仅按需创建已启用平台的 WebView，省内存且减少冷启动指纹暴露
     if (foregroundPlatform == null) {
         AndroidView(
             modifier = Modifier.fillMaxSize().alpha(0.01f),
@@ -308,7 +309,7 @@ private fun OffscreenWebViewHost(
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                     isFocusable = false
                     isFocusableInTouchMode = false
-                    listOf("meituan", "eleme", "jd").forEach { p ->
+                    listOf("meituan", "eleme", "jd").filter { it in enabledPlatforms }.forEach { p ->
                         val wv = webViewPool.getOrCreate(p)
                         wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                         wv.isFocusable = false
@@ -324,7 +325,24 @@ private fun OffscreenWebViewHost(
                     }
                 }
             },
-            update = {}
+            update = { container ->
+                listOf("meituan", "eleme", "jd").filter { it in enabledPlatforms }.forEach { p ->
+                    val wv = webViewPool.getOrCreate(p)
+                    if (wv.parent !== container) {
+                        wv.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                        wv.isFocusable = false
+                        wv.isFocusableInTouchMode = false
+                        (wv.parent as? ViewGroup)?.removeView(wv)
+                        container.addView(
+                            wv,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        )
+                    }
+                }
+            }
         )
     }
 }
@@ -608,9 +626,28 @@ private fun WaimaiHubAppRoot(
                         keyword = keyword,
                         location = location,
                         previous = searchResp,
-                        reuseRecentSince = openedAt
+                        reuseRecentSince = openedAt,
+                        enabledPlatforms = enabledPlatforms
                     )
                     searchResp = updated
+                    searchStages = listOf("meituan", "eleme", "jd").associateWith { p ->
+                        if (p !in enabledPlatforms) {
+                            PlatformStageStatus(p, "已关闭", done = true, isWarning = false, count = 0)
+                        } else {
+                            val cnt = updated.platformCandidates[p]?.size ?: 0
+                            val hint = updated.platformHints[p]
+                            val hasErr = updated.errors.containsKey(p)
+                            val warn = (hasErr || !hint.isNullOrBlank()) && cnt == 0
+                            val lbl = when {
+                                cnt > 0 -> "${cnt}店"
+                                hint?.contains("登录") == true -> "未登录"
+                                hint?.contains("验证") == true || hint?.contains("冷却") == true -> "需验证"
+                                hasErr -> "超时"
+                                else -> "0店"
+                            }
+                            PlatformStageStatus(p, lbl, done = true, isWarning = warn, count = cnt)
+                        }
+                    }
                 }
                 authStates = localEngine.getPlatformAuthStates()
                 searching = false
@@ -631,20 +668,29 @@ private fun WaimaiHubAppRoot(
         Toast.makeText(activity, tip, Toast.LENGTH_SHORT).show()
     }
 
-    // 切回前台时刷新伴侣状态，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店
+    // 切回前台时刷新伴侣状态，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店（同时消掉该平台旧的验证横幅）
     LaunchedEffect(resumeTick, companionSnapshots) {
         companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
         val curShop = selectedShop
         if (curShop != null && companionSnapshots.isNotEmpty()) {
             val merged = runCatching { localEngine.mergeCompanionIntoCurrentMenu(curShop) }.getOrNull()
             if (merged != null) {
-                val (updatedShop, updatedMenu) = merged
                 val prev = menuItems
-                selectedShop = updatedShop
-                menuItems = updatedMenu.items
-                menuNotes = (updatedMenu.notes + menuNotes).distinct().take(6)
+                selectedShop = merged.shop
+                menuItems = merged.menu.items
+                val syncedNames = merged.syncedPlatforms.keys.map { PlatformBrands.of(it).cnName }
+                val cleanedOldNotes = menuNotes.filterNot { note ->
+                    syncedNames.any { cn -> note.contains(cn) } &&
+                        (note.contains("验证") || note.contains("滑块") || note.contains("尚未登录") || note.contains("601") || note.contains("暂未完整") || note.contains("暂未抓到"))
+                }
+                menuNotes = (merged.menu.notes + cleanedOldNotes).distinct().take(6)
+                val nextStages = menuStages.toMutableMap()
+                merged.syncedPlatforms.forEach { (p, totalCnt) ->
+                    nextStages[p] = PlatformStageStatus(p, "官方App·${totalCnt}道", done = true, isWarning = false, count = totalCnt)
+                }
+                menuStages = nextStages
                 if (prev.isNotEmpty() && cartQty.isNotEmpty()) {
-                    cartQty = remapCartQty(prev, updatedMenu.items, cartQty)
+                    cartQty = remapCartQty(prev, merged.menu.items, cartQty)
                 }
                 Toast.makeText(activity, "已自动同步官方 App 伴侣价格（0风控）", Toast.LENGTH_SHORT).show()
             }
@@ -684,10 +730,11 @@ private fun WaimaiHubAppRoot(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // 底层 WebView 宿主（完全独立 Composable，绝不随业务状态重组，空闲自动休眠）
+        // 底层 WebView 宿主（完全独立 Composable，绝不随业务状态重组，按启用平台懒挂载，空闲自动休眠）
         OffscreenWebViewHost(
             webViewPool = webViewPool,
-            foregroundPlatform = activeWebViewPlatform
+            foregroundPlatform = activeWebViewPlatform,
+            enabledPlatforms = enabledPlatforms
         )
 
         // 主界面平滑切换：首页搜店 <-> 店内选菜

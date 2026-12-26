@@ -74,32 +74,36 @@
     }
   } catch (e) {}
 
-  // 0.1 零痕迹私有 MessagePort 通信通道（取代明文 window.WaimaiAndroidBridge，防止风控扫描全局桥对象）
-  let __wmPort = null;
-  const __wmPendingMsgs = [];
-  const postToNative = (packet) => {
-    try {
-      const s = JSON.stringify(packet);
-      if (__wmPort) {
-        __wmPort.postMessage(s);
-      } else {
-        if (__wmPendingMsgs.length < 24) __wmPendingMsgs.push(s);
-      }
-    } catch (e) {}
-  };
-  if (!window.__WM_PORT_LISTENER__) {
-    setHiddenFlag('__WM_PORT_LISTENER__', true);
+  // 0.1 零痕迹私有 MessagePort 单例信道（取代明文 window.WaimaiAndroidBridge，防止风控扫描全局桥对象）
+  // 关键：跨多次 bridgeJs 注入复用同一个不可枚举单例，绝不重置 __wmPort 为 null，也不丢弃早发报文
+  if (!window.__WM_CH__) {
+    const ch = { port: null, pending: [] };
+    setHiddenFlag('__WM_CH__', ch);
+    setHiddenFlag('__WM_PORT_OK__', false);
     window.addEventListener('message', function (ev) {
       try {
         if (ev && ev.data === '__WM_PORT_INIT__' && ev.ports && ev.ports[0]) {
-          __wmPort = ev.ports[0];
-          while (__wmPendingMsgs.length > 0) {
-            try { __wmPort.postMessage(__wmPendingMsgs.shift()); } catch (e) { break; }
+          ch.port = ev.ports[0];
+          setHiddenFlag('__WM_PORT_OK__', true);
+          while (ch.pending.length > 0) {
+            try { ch.port.postMessage(ch.pending.shift()); } catch (e) { break; }
           }
         }
       } catch (e) {}
     });
   }
+  const postToNative = (packet) => {
+    try {
+      const ch = window.__WM_CH__;
+      if (!ch) return;
+      const s = JSON.stringify(packet);
+      if (ch.port) {
+        ch.port.postMessage(s);
+      } else if (ch.pending.length < 48) {
+        ch.pending.push(s);
+      }
+    } catch (e) {}
+  };
 
   // 1. Geolocation override so H5 pages get reliable coordinates immediately
   if (!window.__WAIMAI_GEO_HOOKED__ && navigator.geolocation) {

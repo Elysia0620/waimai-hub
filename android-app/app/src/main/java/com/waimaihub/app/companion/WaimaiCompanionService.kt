@@ -41,7 +41,7 @@ class WaimaiCompanionService : AccessibilityService() {
         private val MIN_ORDER_RE = Regex("""起送\s*[¥￥]?\s*(\d+(?:\.\d+)?)|[¥￥]?\s*(\d+(?:\.\d+)?)\s*起送""")
         private val DELIVERY_RE = Regex("""(?:配送费?|运费)\s*(?:约)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
         private val SALES_OR_NOISE_RE = Regex(
-            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|点菜|商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|神券|红包|外卖|美团|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝).*"""
+            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|点菜|点餐|商品|全部商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|超级会员|神券|红包|外卖|美团|美团外卖|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝|首页|订单|我的).*"""
         )
 
         fun componentName(context: Context): String {
@@ -139,7 +139,7 @@ class WaimaiCompanionService : AccessibilityService() {
 
         worker.execute {
             runCatching {
-                parseAndRecord(platform, nodes, screenWidth, screenHeight)
+                parseAndRecord(pkg, platform, nodes, screenWidth, screenHeight)
             }.onFailure {
                 Log.w(TAG, "parseAndRecord error: ${it.message}")
             }
@@ -193,21 +193,24 @@ class WaimaiCompanionService : AccessibilityService() {
     }
 
     private fun parseAndRecord(
+        pkg: String,
         platform: String,
         nodes: List<TextNode>,
         screenWidth: Int,
         screenHeight: Int
     ) {
-        // 仅在看起来像外卖店铺/商品页时才入库（防止把淘宝首页或京东数码商品页误当外卖）
+        // 仅在看起来像外卖店铺/商品页时才入库（防止把美团主 App 的酒店/电影/团购，或淘宝首页/京东数码页误当外卖）
         val allJoined = nodes.joinToString(" ") { it.text }
-        val looksLikeTakeoutPage = platform == "meituan" || platform == "eleme" && (
-            allJoined.contains("起送") || allJoined.contains("配送") || allJoined.contains("月售") ||
-                allJoined.contains("选规格") || allJoined.contains("点菜") || allJoined.contains("去结算")
-            ) || platform == "jd" && (
-            allJoined.contains("起送") || allJoined.contains("配送") || allJoined.contains("秒送") ||
-                allJoined.contains("小时达") || allJoined.contains("月售") || allJoined.contains("选规格") ||
-                allJoined.contains("去结算") || allJoined.contains("门店")
-            )
+        val hasCoreTakeoutCue = allJoined.contains("起送") || allJoined.contains("配送") ||
+            allJoined.contains("月售") || allJoined.contains("选规格") ||
+            allJoined.contains("点菜") || allJoined.contains("去结算") || allJoined.contains("打包费")
+        val looksLikeTakeoutPage = when {
+            pkg == "com.sankuai.meituan.takeoutnew" -> hasCoreTakeoutCue || allJoined.contains("评价") || allJoined.contains("商家")
+            platform == "meituan" -> hasCoreTakeoutCue && !allJoined.contains("入住") && !allJoined.contains("离店") && !allJoined.contains("选座")
+            platform == "eleme" -> hasCoreTakeoutCue
+            platform == "jd" -> hasCoreTakeoutCue || allJoined.contains("秒送") || allJoined.contains("小时达")
+            else -> false
+        }
         if (!looksLikeTakeoutPage) return
 
         // 1. 解析店头信息（起送、配送、满减、红包、店名）

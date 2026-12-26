@@ -27,11 +27,18 @@ class LocalDiskCache(context: Context) {
     )
 
     @Serializable
+    data class DiskMenuTag(
+        val tagId: String,
+        val tagName: String
+    )
+
+    @Serializable
     data class DiskMenuEntry(
         val timestamp: Long,
         val dishes: List<PlatformDish>,
         val notes: List<String>,
-        val updatedShop: PlatformShopCandidate? = null
+        val updatedShop: PlatformShopCandidate? = null,
+        val incompleteTags: List<DiskMenuTag> = emptyList()
     )
 
     private fun hashKey(prefix: String, rawKey: String): File {
@@ -78,13 +85,15 @@ class LocalDiskCache(context: Context) {
         key: String,
         dishes: List<PlatformDish>,
         notes: List<String>,
-        updatedShop: PlatformShopCandidate? = null
+        updatedShop: PlatformShopCandidate? = null,
+        incompleteTags: List<Pair<String, String>> = emptyList()
     ) {
         if (dishes.isEmpty()) return
         runCatching {
             val f = hashKey("menu", key)
+            val tagEntries = incompleteTags.map { DiskMenuTag(it.first, it.second) }
             f.writeText(
-                json.encodeToString(DiskMenuEntry(System.currentTimeMillis(), dishes, notes, updatedShop)),
+                json.encodeToString(DiskMenuEntry(System.currentTimeMillis(), dishes, notes, updatedShop, tagEntries)),
                 Charsets.UTF_8
             )
         }

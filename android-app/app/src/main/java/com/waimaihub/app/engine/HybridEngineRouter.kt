@@ -50,6 +50,12 @@ class LocalWebViewEngine(
         val timestamp: Long
     )
 
+    data class CompanionMergeResult(
+        val shop: AggregatedShop,
+        val menu: MenuResponse,
+        val syncedPlatforms: Map<String, Int>
+    )
+
     private val shopCache = ConcurrentHashMap<String, PlatformShopCandidate>()
     private val menuPlatformCache = ConcurrentHashMap<String, CachedPlatformMenu>()
     private val searchCache = ConcurrentHashMap<String, CachedSearch>()
@@ -509,11 +515,12 @@ class LocalWebViewEngine(
         keyword: String,
         location: GeoLocation,
         previous: ShopSearchResponse?,
-        reuseRecentSince: Long = 0L
+        reuseRecentSince: Long = 0L,
+        enabledPlatforms: Set<String> = setOf("meituan", "eleme", "jd")
     ): ShopSearchResponse {
         val kw = keyword.trim()
         if (kw.isBlank() || previous == null) {
-            return searchShops(kw, location)
+            return searchShopsStreaming(kw, location, enabledPlatforms = enabledPlatforms) { _, _ -> }
         }
         val t0 = System.currentTimeMillis()
         pool.updateLocation(location.lat, location.lng)
@@ -552,12 +559,14 @@ class LocalWebViewEngine(
             platformHints = hints.toMap(),
             platformCandidates = byPlatform.toMap()
         )
-        val sKey = "${kw.lowercase()}|${"%.3f".format(location.lat)}|${"%.3f".format(location.lng)}"
+        val activeSet = enabledPlatforms.ifEmpty { setOf("meituan", "eleme", "jd") }
+        val sKey = "${kw.lowercase()}|${"%.3f".format(location.lat)}|${"%.3f".format(location.lng)}|${activeSet.sorted().joinToString(",")}"
         if (aggregated.isNotEmpty() && hints.values.none {
                 it.contains("验证") || it.contains("限流") || it.contains("风控") || it.contains("尚未登录")
             }
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
+            withContext(Dispatchers.IO) { diskCache.putSearch(sKey, resp) }
         }
         return resp
     }
@@ -971,6 +980,11 @@ class LocalWebViewEngine(
                     } else if (disk != null) {
                         mtList.addAll(disk.dishes)
                         disk.updatedShop?.let { shopCache[cKey] = it }
+                        if (disk.incompleteTags.isNotEmpty()) {
+                            incompleteMeituanTags[sid] = disk.incompleteTags.map { it.tagId to it.tagName }
+                        } else {
+                            incompleteMeituanTags.remove(sid)
+                        }
                         menuPlatformCache[cKey] = CachedPlatformMenu(disk.dishes, disk.notes, disk.timestamp)
                         if (!skipFetch) pNotes.add("美团菜单命中 30 分钟磁盘缓存（${disk.dishes.size} 项，零请求）")
                         hitCache = true
@@ -1084,7 +1098,7 @@ class LocalWebViewEngine(
                                     incompleteMeituanTags.remove(sid)
                                 }
                                 withContext(Dispatchers.IO) {
-                                    diskCache.putPlatformMenu(cKey, okFull.dishes, okFull.notes, updatedShop)
+                                    diskCache.putPlatformMenu(cKey, okFull.dishes, okFull.notes, updatedShop, okFull.incompleteTags)
                                 }
                             } else if (mtLoginHit || pool.isLoginPage("meituan")) {
                                 pNotes.add("美团尚未登录：点「去美团登录」或「官方App抄价」即可单独补拉美团菜单")
@@ -1498,7 +1512,7 @@ class LocalWebViewEngine(
                     val fullMt = lastMenuByPlatform["meituan"]?.toList().orEmpty()
                     menuPlatformCache[cKey] = CachedPlatformMenu(fullMt, notes.toList(), System.currentTimeMillis())
                     withContext(Dispatchers.IO) {
-                        diskCache.putPlatformMenu(cKey, fullMt, notes.toList(), shopCache[cKey])
+                        diskCache.putPlatformMenu(cKey, fullMt, notes.toList(), shopCache[cKey], remain)
                     }
                 } else {
                     notes.add("分类「$tagName」暂无更多新菜品")
@@ -1515,9 +1529,10 @@ class LocalWebViewEngine(
     /**
      * 模式 B 回流合流：用户从官方美团/饿了么/京东 App 切回 WaimaiHub 时，自动把伴侣刚采集到的菜品、配送费与满减合并进当前门店。
      */
-    suspend fun mergeCompanionIntoCurrentMenu(shop: AggregatedShop): Pair<AggregatedShop, MenuResponse>? {
+    suspend fun mergeCompanionIntoCurrentMenu(shop: AggregatedShop): CompanionMergeResult? {
         var changed = false
         val notes = mutableListOf<String>()
+        val syncedPlatforms = LinkedHashMap<String, Int>()
         val updatedPlatforms = LinkedHashMap<String, PlatformShopCandidate>(shop.platforms)
 
         listOf("meituan", "eleme", "jd").forEach { p ->
@@ -1563,9 +1578,12 @@ class LocalWebViewEngine(
                 updatedPlatforms[p] = nextShop
             }
 
-            if (added > 0) {
+            if (added > 0 || existingCand == null) {
                 changed = true
-                notes.add("已从官方 ${platformCn(p)} App 同步 +$added 项商品报价（0风控）")
+                syncedPlatforms[p] = curList.size
+                if (added > 0) {
+                    notes.add("已从官方 ${platformCn(p)} App 同步 +$added 项商品报价（0风控）")
+                }
             }
         }
 
@@ -1575,7 +1593,11 @@ class LocalWebViewEngine(
             matchedCount = updatedPlatforms.size
         )
         val unified = unifyWithOptionalAi(updatedShop.displayName, lastMenuByPlatform.mapValues { it.value.toList() }, notes)
-        return updatedShop to MenuResponse(items = unified, fromCache = false, notes = notes)
+        return CompanionMergeResult(
+            shop = updatedShop,
+            menu = MenuResponse(items = unified, fromCache = false, notes = notes),
+            syncedPlatforms = syncedPlatforms.toMap()
+        )
     }
 
     /**

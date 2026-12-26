@@ -236,6 +236,37 @@ class OffscreenWebViewPool(private val context: Context) {
         }
     }
 
+    /**
+     * 先注入 envJs 与 bridgeJs，并在 JS 渲染线程确认监听器注册完成后再投递 __WM_PORT_INIT__，
+     * 彻底杜绝 postWebMessage 抢跑丢失与 onPageFinished 误关在途健康端口的问题。
+     */
+    private fun injectBridgeAndEnsurePort(
+        platform: String,
+        view: WebView?,
+        forceNewPort: Boolean = false,
+        onReady: (() -> Unit)? = null
+    ) {
+        if (view == null) {
+            onReady?.invoke()
+            return
+        }
+        val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
+        view.evaluateJavascript(envJs, null)
+        view.evaluateJavascript(bridgeJs) {
+            if (forceNewPort || !activePorts.containsKey(platform)) {
+                attachPrivateMessageChannel(platform, view)
+                onReady?.invoke()
+            } else {
+                view.evaluateJavascript("Boolean(window.__WM_PORT_OK__)") { okRes ->
+                    if (okRes != "true") {
+                        attachPrivateMessageChannel(platform, view)
+                    }
+                    onReady?.invoke()
+                }
+            }
+        }
+    }
+
     private fun handleBridgeMessage(platform: String, raw: String) {
         runCatching {
             val obj = msgJson.parseToJsonElement(raw).jsonObject
@@ -340,18 +371,12 @@ class OffscreenWebViewPool(private val context: Context) {
                                 failFastPending(platform, riskHit = true, loginHit = false, blockedUrl = u)
                             }
                         }
-                        val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
-                        view?.evaluateJavascript(envJs, null)
-                        view?.evaluateJavascript(bridgeJs, null)
-                        attachPrivateMessageChannel(platform, view)
+                        injectBridgeAndEnsurePort(platform, view, forceNewPort = true)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
-                        view?.evaluateJavascript(envJs, null)
-                        view?.evaluateJavascript(bridgeJs, null)
-                        attachPrivateMessageChannel(platform, view)
+                        injectBridgeAndEnsurePort(platform, view, forceNewPort = false)
                         CookieManager.getInstance().flush()
                     }
                 }
@@ -499,13 +524,9 @@ class OffscreenWebViewPool(private val context: Context) {
             val wv = getOrCreate(platform)
             wv.onResume()
             val escaped = payloadJson.replace("\\", "\\\\").replace("'", "\\'")
-            val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
-            wv.evaluateJavascript(envJs, null)
-            wv.evaluateJavascript(bridgeJs, null)
-            if (!activePorts.containsKey(platform)) {
-                attachPrivateMessageChannel(platform, wv)
+            injectBridgeAndEnsurePort(platform, wv, forceNewPort = false) {
+                wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
             }
-            wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
         }
 
         return try {

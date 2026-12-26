@@ -4,15 +4,15 @@
 
 复用用户本人在本地登录的**美团外卖 / 饿了么（淘宝闪购） / 京东秒送**会话，搜索同一门店并自动对齐商品与杯型规格，一键核算**真实到手价**（商品价 + 打包费 + 配送费 - 满减 - 可用神券/红包 + 凑单省钱建议），并一键跳转最便宜平台完成下单。
 
-> **零门槛安装**：**无需 Root 权限、无需 ADB 调试、无需无障碍权限、无需连接电脑**。普通 Android 手机（Android 8.0+）直接前往 [Releases 页面](https://github.com/Elysia0620/waimai-hub/releases/latest) 下载 APK 安装即可使用。
+> **双模式按需选择**：默认 **模式 A（低频隐身 WebView）** **无需 Root 权限、无需 ADB 调试、无需无障碍权限、无需连接电脑**，普通 Android 手机（Android 8.0+）直接前往 [Releases 页面](https://github.com/Elysia0620/waimai-hub/releases/latest) 下载 APK 安装即可使用；同时提供可选 **模式 B（官方 App 白名单伴侣抄价）**，仅在用户主动开启时通过 `android:packageNames` 严格限定监听美团 / 饿了么 / 京东官方外卖 App，彻底绕开 H5 风控滑块。
 
 ## 核心特性
 
-- **手机端独立实采（零 Root / 零 ADB）**：内置三平台离屏 WebView 引擎，所有账号登录态与请求均在 App 沙盒内本地完成，不需要 Root、ADB 或无障碍权限，不上传任何 Cookie 或个人隐私数据。
-- **跨平台门店与菜品对齐**：自动聚合同一门店的三平台入口，支持规格/杯型识别与手动微调分店绑定；可选接入兼容 OpenAI 格式的大模型 API（如 DeepSeek）辅助复杂菜名对齐。
-- **真实到手价核算**：综合计算商品原价、打包费、配送费、满减门槛、红包神券，并自动给出「再凑 X 元省 Y 元」的凑单策略。
-- **轻量风控保护**：内置搜索缓存、请求限流与滑块验证弹窗接管，触发安全验证时一键手动过检并自动续跑。
-- **云端免配置出包**：集成 GitHub Actions 工作流，Fork 后直接运行即可自动生成签名并构建 Debug APK。
+- **模式 A · 低频隐身 WebView（零额外权限 / 免 Root）**：内置三平台离屏 WebView，采用 `WebViewCompat.createWebMessageChannel` 私有 `MessagePort` 信道（无全局明文 `JavascriptInterface`）、Release 关闭 WebView 调试、美团进店按需懒加载、30 分钟本地磁盘持久化缓存与平台独立开关，最大程度降低风控触发率；所有登录态与缓存均仅留存在本机沙盒。
+- **模式 B · 官方 App 定向伴侣抄价（可选，0 H5 风控）**：可选白名单 `AccessibilityService` 严格限定仅监听官方外卖 App（绝不监听微信、支付宝、输入法或其他软件，无悬浮窗/存储权限）；逛官方 App 滑看 1-2 屏自动同步菜品与满减，或在 H5 触发滑块时点「官方App抄价」一键接力，切回自动合流比价（支持 Root 一键开启或系统无障碍手动开启）。
+- **跨平台门店与菜品对齐**：流式并发搜店与 0ms 菜单秒开，支持杯型/规格识别与手动微调分店绑定；可选接入兼容 OpenAI 格式的大模型 API（如 DeepSeek）辅助后台静默精排。
+- **真实到手价核算**：综合计算商品价、打包费、配送费、满减门槛、红包神券与逐品单价对照表，并自动给出「再凑 X 元省 Y 元」的凑单策略。
+- **云端免配置出包**：集成 GitHub Actions 工作流，Fork 后即可自动签名构建 Release APK 并随 `v*` 标签自动发布 GitHub Release。
 
 ## 目录结构
 
@@ -36,9 +36,9 @@ waimai-hub/
 
 1. Fork 本仓库。
 2. 在 GitHub 仓库的 **Actions** 页面运行 `Build WaimaiHub Android APK` 工作流（或推送任意改动到 `android-app/`；推送 `v*` 标签会自动发布带 APK 的 GitHub Release）。
-3. 构建完成后下载 Artifact 中的 `WaimaiHub-debug-apk` 并安装到手机。
+3. 构建完成后下载 Artifact 中的 `WaimaiHub-release-apk` 并安装到手机。
 
-> 如需在多次云端构建之间保持固定签名（便于覆盖安装保留登录态），可将本地 `debug.keystore` 进行 Base64 编码后配置为仓库 Secret `ANDROID_DEBUG_KEYSTORE_B64`；未配置时工作流会自动生成临时 Debug Keystore。
+> 如需在多次云端构建之间保持固定签名（便于覆盖安装保留登录态），可将本地 `debug.keystore` 进行 Base64 编码后配置为仓库 Secret `ANDROID_DEBUG_KEYSTORE_B64`；未配置时工作流会自动生成临时 Keystore。
 
 ### 方式三：本地构建 Android APK
 
@@ -46,7 +46,7 @@ waimai-hub/
 
 ```bash
 cd android-app
-gradle assembleDebug
+gradle assembleRelease
 ```
 
 ### 使用流程（Android 端）
