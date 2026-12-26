@@ -34,6 +34,10 @@ object AppLauncher {
             if (platform == "eleme" && !shopId.isNullOrBlank() && !shopId.startsWith("ele_dom_")) {
                 add("eleme://restaurant?restaurant_id=$shopId")
             }
+            if (platform == "jd" && !shopId.isNullOrBlank()) {
+                val params = java.net.URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$shopId"}""", "UTF-8")
+                add("openapp.jdmobile://virtual?params=$params")
+            }
         }
         for (link in candidates) {
             val launched = runCatching {

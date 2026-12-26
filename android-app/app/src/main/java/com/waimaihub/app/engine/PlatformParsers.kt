@@ -53,6 +53,23 @@ object PlatformParsers {
         }.getOrDefault(trimmed)
     }
 
+    fun unescapeHtml(raw: String): String {
+        if (!raw.contains('&')) return raw
+        return raw
+            .replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace(Regex("""&#(\d+);""")) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+            }
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+    }
+
     fun extractFirstNumber(text: String?, defaultVal: Double = 0.0): Double {
         if (text.isNullOrBlank()) return defaultVal
         return numRe.find(text)?.groupValues?.get(1)?.toDoubleOrNull() ?: defaultVal
@@ -144,20 +161,21 @@ object PlatformParsers {
         if (specA.isNotBlank() && specB.isNotBlank()) return 0.0
         val known = specA.ifBlank { specB }
         return when (known) {
-            "中杯", "中份", "单人" -> if (priceDiffRatio <= 0.22) 0.65 else 0.0
-            "大杯", "大份", "小杯", "小份" -> if (priceDiffRatio <= 0.12) 0.50 else 0.0
+            "中杯", "中份", "单人" -> if (priceDiffRatio <= 0.20) 0.65 else 0.0
+            "小杯", "小份" -> if (priceDiffRatio <= 0.12) 0.55 else 0.0
+            "大杯", "大份", "超大杯", "超大份" -> if (priceDiffRatio <= 0.05) 0.50 else 0.0
             else -> 0.0
         }
     }
 
     fun cleanDisplayDishName(rawName: String): String {
-        return rawName
+        return unescapeHtml(rawName)
             .replace(Regex("""【[^】]{1,12}】"""), "")
             .replace(Regex("""\[[^\]]{1,12}]"""), "")
             .replace(Regex("""^(招牌|热销|人气|必点|爆款|推荐|经典|新品|门店第\d+|店长推荐|超值|限量)[·\s\-|]*"""), "")
             .replace(Regex("""\s+"""), " ")
             .trim()
-            .ifBlank { rawName.trim() }
+            .ifBlank { unescapeHtml(rawName).trim() }
     }
 
     fun parseFullReductionsFromText(text: String): List<FullReductionRule> {
@@ -935,7 +953,7 @@ object PlatformParsers {
 
         for (trEl in tagResults) {
             val tr = trEl.asObj ?: continue
-            val cat = tr["tagName"].asStr?.trim().orEmpty().ifBlank { "门店商品" }
+            val cat = unescapeHtml(tr["tagName"].asStr?.trim().orEmpty()).ifBlank { "门店商品" }
             if (cat.contains("须知")) continue
             catNames.add(cat)
             val spus = tr["spus"].asArr ?: continue
@@ -954,7 +972,7 @@ object PlatformParsers {
         for ((spuId, entry) in spuMap) {
             val cat = entry.category
             val s = entry.obj
-            val spuName = s["name"].asStr?.trim().orEmpty()
+            val spuName = unescapeHtml(s["name"].asStr?.trim().orEmpty())
             if (spuName.isBlank() || spuName == "温馨提示") continue
             val skus = s["skus"].asArr.orEmpty()
             val unit = s["unit"].asStr.orEmpty()
@@ -978,7 +996,11 @@ object PlatformParsers {
             for (skEl in skus) {
                 val sk = skEl.asObj ?: continue
                 val specTxt = sk["spec"].asStr.orEmpty()
-                val lbl = extractSkuCupSpec(specTxt, spuName, "$spuName $cat $unit")
+                var lbl = extractSkuCupSpec(specTxt, spuName, "$spuName $cat $unit")
+                // 单个甜品/小食常在美团标「1人份(1人份)」，若 SPU 仅 1 个 SKU 且非套餐则不强加「单人」标签
+                if (skus.size == 1 && lbl == "单人" && !Regex("""(餐|套餐|桶|人份|份)""").containsMatchIn(spuName)) {
+                    lbl = ""
+                }
                 groups.getOrPut(lbl) { mutableListOf() }.add(sk)
             }
 
@@ -1028,9 +1050,88 @@ object PlatformParsers {
         )
     }
 
+    data class ElemeStoreHeadPromo(
+        val fullReductions: List<FullReductionRule> = emptyList(),
+        val coupons: List<CouponCandidate> = emptyList(),
+        val promoTags: List<String> = emptyList(),
+        val minOrderPrice: Double? = null,
+        val baseDeliveryFee: Double? = null
+    )
+
+    /**
+     * 解析饿了么门店头部接口 store.detail.head.query.v2，提取店头满减（如 25减5、28减10）、店铺红包与配送优惠。
+     */
+    fun parseElemeStoreHead(rawBody: String): ElemeStoreHeadPromo {
+        val root = runCatching { json.parseToJsonElement(stripJsonp(rawBody)).asObj }.getOrNull()
+            ?: return ElemeStoreHeadPromo()
+        val rm = root["data"].asObj?.get("resultMap").asObj ?: root["data"].asObj ?: return ElemeStoreHeadPromo()
+        val storeHead = rm["storeHead"].asObj ?: return ElemeStoreHeadPromo()
+
+        val promoStrings = mutableListOf<String>()
+        fun collectText(el: JsonElement?, depth: Int = 0) {
+            if (el == null || depth > 8) return
+            when (el) {
+                is JsonPrimitive -> {
+                    val s = el.asStr?.trim().orEmpty()
+                    if (s.length in 2..60 && !s.startsWith("http") && !s.startsWith("eleme://")) {
+                        promoStrings.add(unescapeHtml(s))
+                    }
+                }
+                is JsonArray -> el.forEach { collectText(it, depth + 1) }
+                is JsonObject -> {
+                    el.forEach { (k, v) ->
+                        if (k !in setOf("userTrack", "bizParams", "jumpLink", "image", "icon", "storeLogo", "announcement")) {
+                            collectText(v, depth + 1)
+                        }
+                    }
+                }
+            }
+        }
+        collectText(storeHead["storePromotionInfo"])
+        storeHead["storeInfo"].asObj?.let { si ->
+            collectText(si["activityList"])
+            collectText(si["promotionTags"])
+            collectText(si["serviceDesc"])
+        }
+
+        val joined = promoStrings.distinct().joinToString(" ")
+        val frs = parseFullReductionsFromText(joined)
+        val cps = parseCouponsFromText(joined)
+        val tags = promoStrings.filter { s ->
+            s.length <= 16 && (s.contains("减") || s.contains("券") || s.contains("红包") || s.contains("配送费") || s.contains("折"))
+        }.distinct().take(8)
+        val minOrder = Regex("""起送\s*[¥￥]?\s*(\d+(?:\.\d+)?)""").find(joined)?.groupValues?.get(1)?.toDoubleOrNull()
+        val delivFee = Regex("""配送(?:费)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""").find(joined)?.groupValues?.get(1)?.toDoubleOrNull()
+        return ElemeStoreHeadPromo(
+            fullReductions = frs,
+            coupons = cps,
+            promoTags = tags,
+            minOrderPrice = minOrder,
+            baseDeliveryFee = delivFee
+        )
+    }
+
+    private fun extractOrderedCupSpecsFromDescription(desc: String): List<String> {
+        if (desc.isBlank()) return emptyList()
+        val cupLine = Regex("""杯型[：:]\s*([^\n·*]{2,80})""").find(desc)?.groupValues?.get(1) ?: desc.take(260)
+        val ordered = mutableListOf<String>()
+        val cupOrderRe = Regex("""(超大杯|特大杯|大杯|中杯|标准杯|常规杯|小杯|迷你杯)""")
+        cupOrderRe.findAll(cupLine).forEach { m ->
+            val norm = when (m.groupValues[1]) {
+                "特大杯" -> "超大杯"
+                "标准杯", "常规杯" -> "中杯"
+                "迷你杯" -> "小杯"
+                else -> m.groupValues[1]
+            }
+            if (norm !in ordered) ordered.add(norm)
+        }
+        return ordered
+    }
+
     /**
      * 解析饿了么整店菜单接口 mtop.alsc.waimai.store.miniapp.store.detail.body.query.v2 响应。
-     * 直接使用 data.resultMap.menu.itemGroups[].items[].specFoods[] 展开每个杯型的真实独立 SKU 价格。
+     * 1. 先按 itemId 去重并优先保留真实分类（非「猜你喜欢」），确保拿到完整 description 与分类名；
+     * 2. 对 specFoods[] 无显式杯型字段但存在多价位档的饮品，结合 description 中「杯型：中杯...；大杯...」按价位升序还原真实杯型，避免大小杯混算。
      */
     fun parseElemeStoreMenu(rawBody: String): FullMenuParseResult {
         val root = runCatching { json.parseToJsonElement(stripJsonp(rawBody)).asObj }.getOrNull()
@@ -1039,94 +1140,160 @@ object PlatformParsers {
         val groups = rm?.get("menu").asObj?.get("itemGroups").asArr
             ?: return FullMenuParseResult(emptyList(), 0, listOf("饿了么菜单响应缺少 itemGroups"))
 
-        val dishes = mutableListOf<PlatformDish>()
-        var itemTotal = 0
-        var validCatCount = 0
+        data class EleItemEntry(var category: String, var obj: JsonObject)
+        val genericCats = setOf("猜你喜欢", "新品推荐", "热门推荐", "推荐", "热销", "人气热卖", "早餐推荐")
+        val itemMap = LinkedHashMap<String, EleItemEntry>()
+        val validCats = linkedSetOf<String>()
 
         for (gEl in groups) {
             val g = gEl.asObj ?: continue
-            val cat = g["name"].asStr ?: g["title"].asStr ?: "门店商品"
+            val cat = unescapeHtml((g["name"].asStr ?: g["title"].asStr ?: "门店商品").trim()).ifBlank { "门店商品" }
             val items = g["items"].asArr ?: continue
-            if (items.isNotEmpty()) validCatCount++
+            if (items.isNotEmpty() && cat != "猜你喜欢") validCats.add(cat)
             for (itEl in items) {
                 val it = itEl.asObj ?: continue
-                // 非当前供应时段的商品跳过（与美团在售菜单口径一致）
                 if (it["inSaleTime"].asBool == false) continue
-                val itemName = it["name"].asStr?.trim().orEmpty()
+                val itemName = unescapeHtml(it["name"].asStr?.trim().orEmpty())
                 if (itemName.isBlank()) continue
-                val itemId = it["itemId"].asStr ?: it["id"].asStr ?: UUID.randomUUID().toString()
-                itemTotal++
-
-                val sfs = it["specFoods"].asArr
-                if (!sfs.isNullOrEmpty()) {
-                    var added = 0
-                    sfs.forEachIndexed { idx, sfEl ->
-                        val sf = sfEl.asObj ?: return@forEachIndexed
-                        val price = sf["price"].asDbl ?: 0.0
-                        if (price <= 0.0) return@forEachIndexed
-                        val specFromArr = sf["specs"].asArr?.mapNotNull { v ->
-                            val vo = v.asObj
-                            vo?.get("value").asStr ?: vo?.get("specValue").asStr ?: vo?.get("name").asStr
-                        }?.joinToString(" ").orEmpty()
-                        val specVal = listOf(specFromArr, sf["spec"].asStr.orEmpty(), sf["specName"].asStr.orEmpty())
-                            .filter { it.isNotBlank() }
-                            .joinToString(" ")
-                            .ifBlank { sf["name"].asStr?.takeIf { it != itemName }.orEmpty() }
-                        val lbl = extractSkuCupSpec(specVal, itemName, "$itemName $cat")
-                        val pkgRaw = sf["packageFee"].asDbl ?: sf["packingFee"].asDbl ?: sf["packing_fee"].asDbl
-                        val pkg = if (pkgRaw != null && pkgRaw >= 0.0) pkgRaw else 1.0
-                        val orig = max(price, sf["originalPrice"].asDbl ?: sf["originPrice"].asDbl ?: price)
-                        val dispName = if (lbl.isNotBlank() && !itemName.contains(lbl)) "$itemName（$lbl）" else itemName
-                        val skuId = sf["skuId"].asStr ?: sf["foodId"].asStr ?: "${itemId}_$idx"
-                        dishes.add(
-                            PlatformDish(
-                                platform = "eleme",
-                                skuId = skuId,
-                                spuId = itemId,
-                                name = dispName,
-                                category = cat,
-                                price = price,
-                                originalPrice = orig,
-                                packageFee = pkg,
-                                inStock = sf["soldOut"].asBool != true,
-                                specLabel = lbl,
-                                rawSpec = specVal.take(30),
-                                hasMultiSpec = sfs.size > 1 && lbl.isBlank()
-                            )
-                        )
-                        added++
+                val itemId = it["itemId"].asStr ?: it["id"].asStr ?: "${itemName}_${it["price"].asStr.orEmpty()}"
+                val existing = itemMap[itemId]
+                val hasDesc = !it["description"].asStr.isNullOrBlank()
+                when {
+                    existing == null -> itemMap[itemId] = EleItemEntry(cat, it)
+                    existing.category in genericCats && cat !in genericCats -> {
+                        existing.category = cat
+                        existing.obj = it
                     }
-                    if (added > 0) continue
+                    existing.obj["description"].asStr.isNullOrBlank() && hasDesc -> {
+                        existing.obj = it
+                        if (existing.category == "猜你喜欢") existing.category = cat
+                    }
                 }
-
-                val price = it["price"].asDbl ?: 0.0
-                if (price <= 0.0) continue
-                val lbl = extractSpecLabel(itemName)
-                val itemPkgRaw = it["packageFee"].asDbl ?: it["packingFee"].asDbl ?: it["packing_fee"].asDbl
-                val itemPkg = if (itemPkgRaw != null && itemPkgRaw >= 0.0) itemPkgRaw else 1.0
-                dishes.add(
-                    PlatformDish(
-                        platform = "eleme",
-                        skuId = it["itemSkuInfo"].asObj?.get("skuId").asStr ?: itemId,
-                        spuId = itemId,
-                        name = itemName,
-                        category = cat,
-                        price = price,
-                        originalPrice = price,
-                        packageFee = itemPkg,
-                        inStock = true,
-                        specLabel = lbl,
-                        rawSpec = "",
-                        hasMultiSpec = false
-                    )
-                )
             }
         }
 
+        val drinkHintRe = Regex("""(茶|奶|咖|拿铁|美式|果|柠檬|饮|冰|沙冰|萃|甘露|轻乳|厚乳|椰|汁|啵啵|抹茶|可可|玛奇朵)""")
+        val dishes = mutableListOf<PlatformDish>()
+
+        for ((itemId, entry) in itemMap) {
+            val cat = entry.category
+            val it = entry.obj
+            val itemName = unescapeHtml(it["name"].asStr?.trim().orEmpty())
+            val descText = unescapeHtml(it["description"].asStr.orEmpty())
+            val sfs = it["specFoods"].asArr
+
+            if (!sfs.isNullOrEmpty()) {
+                data class RawSpecFood(
+                    val sf: JsonObject,
+                    val idx: Int,
+                    val price: Double,
+                    val specVal: String,
+                    var label: String
+                )
+                val parsedFoods = sfs.mapIndexedNotNull { idx, sfEl ->
+                    val sf = sfEl.asObj ?: return@mapIndexedNotNull null
+                    val price = sf["price"].asDbl ?: return@mapIndexedNotNull null
+                    if (price <= 0.0) return@mapIndexedNotNull null
+                    val specFromArr = sf["specs"].asArr?.mapNotNull { v ->
+                        val vo = v.asObj
+                        vo?.get("value").asStr ?: vo?.get("specValue").asStr ?: vo?.get("name").asStr
+                    }?.joinToString(" ").orEmpty()
+                    val specVal = listOf(specFromArr, sf["spec"].asStr.orEmpty(), sf["specName"].asStr.orEmpty())
+                        .filter { s -> s.isNotBlank() }
+                        .joinToString(" ")
+                        .ifBlank { sf["name"].asStr?.takeIf { n -> n != itemName }.orEmpty() }
+                    val lbl = extractSkuCupSpec(specVal, itemName, "$itemName $cat")
+                    RawSpecFood(sf, idx, price, specVal, lbl)
+                }
+
+                // 若所有 specFoods 均缺少显式杯型字段，但存在多个不同价格档位，则通过 description 杯型说明或饮品价位档推断杯型
+                val distinctPrices = parsedFoods.map { it.price }.distinct().sorted()
+                if (distinctPrices.size >= 2 && parsedFoods.all { it.label.isBlank() }) {
+                    val descCups = extractOrderedCupSpecsFromDescription(descText)
+                    val inferredLabels: List<String> = when {
+                        descCups.size == distinctPrices.size -> descCups
+                        distinctPrices.size == 2 && (descText.contains("杯") || drinkHintRe.containsMatchIn("$cat $itemName")) ->
+                            listOf("中杯", "大杯")
+                        distinctPrices.size == 3 && (descText.contains("杯") || drinkHintRe.containsMatchIn("$cat $itemName")) ->
+                            listOf("小杯", "中杯", "大杯")
+                        else -> emptyList()
+                    }
+                    if (inferredLabels.size == distinctPrices.size) {
+                        val priceToCup = distinctPrices.zip(inferredLabels).toMap()
+                        parsedFoods.forEach { rf ->
+                            rf.label = priceToCup[rf.price].orEmpty()
+                        }
+                    }
+                }
+
+                // 同杯型多 SKU 时按在售最低价归组（与美团保持一致）
+                val grouped = LinkedHashMap<String, MutableList<RawSpecFood>>()
+                parsedFoods.forEach { rf ->
+                    val gKey = rf.label.ifBlank { "p_${rf.price}" }
+                    grouped.getOrPut(gKey) { mutableListOf() }.add(rf)
+                }
+
+                var added = 0
+                for ((_, list) in grouped) {
+                    val available = list.filter { it.sf["soldOut"].asBool != true }.ifEmpty { list }
+                    val best = available.minByOrNull { it.price } ?: continue
+                    val sf = best.sf
+                    val price = best.price
+                    val lbl = best.label
+                    val pkgRaw = sf["packageFee"].asDbl ?: sf["packingFee"].asDbl ?: sf["packing_fee"].asDbl
+                    val pkg = if (pkgRaw != null && pkgRaw >= 0.0) pkgRaw else 1.0
+                    val orig = max(price, sf["originalPrice"].asDbl ?: sf["originPrice"].asDbl ?: price)
+                    val dispName = if (lbl.isNotBlank() && !itemName.contains(lbl)) "$itemName（$lbl）" else itemName
+                    val skuId = sf["skuId"].asStr ?: sf["foodId"].asStr ?: "${itemId}_${best.idx}"
+                    dishes.add(
+                        PlatformDish(
+                            platform = "eleme",
+                            skuId = skuId,
+                            spuId = itemId,
+                            name = dispName,
+                            category = cat,
+                            price = price,
+                            originalPrice = orig,
+                            packageFee = pkg,
+                            inStock = sf["soldOut"].asBool != true,
+                            specLabel = lbl,
+                            rawSpec = best.specVal.take(30),
+                            hasMultiSpec = distinctPrices.size > 1 && lbl.isBlank()
+                        )
+                    )
+                    added++
+                }
+                if (added > 0) continue
+            }
+
+            val price = it["price"].asDbl ?: 0.0
+            if (price <= 0.0) continue
+            val lbl = extractSpecLabel(itemName)
+            val itemPkgRaw = it["packageFee"].asDbl ?: it["packingFee"].asDbl ?: it["packing_fee"].asDbl
+            val itemPkg = if (itemPkgRaw != null && itemPkgRaw >= 0.0) itemPkgRaw else 1.0
+            dishes.add(
+                PlatformDish(
+                    platform = "eleme",
+                    skuId = it["itemSkuInfo"].asObj?.get("skuId").asStr ?: itemId,
+                    spuId = itemId,
+                    name = itemName,
+                    category = cat,
+                    price = price,
+                    originalPrice = price,
+                    packageFee = itemPkg,
+                    inStock = true,
+                    specLabel = lbl,
+                    rawSpec = "",
+                    hasMultiSpec = false
+                )
+            )
+        }
+
+        val distinctDishes = dishes.distinctBy { "${it.skuId}_${it.specLabel}_${it.price}" }
         return FullMenuParseResult(
-            dishes = dishes.distinctBy { "${it.skuId}_${it.price}" },
-            categoryCount = validCatCount,
-            notes = listOf("饿了么整店菜单：$validCatCount 个分类，$itemTotal 款商品，展开杯型后 ${dishes.size} 个规格项")
+            dishes = distinctDishes,
+            categoryCount = max(validCats.size, 1),
+            notes = listOf("饿了么整店菜单：${max(validCats.size, 1)} 个分类，${itemMap.size} 款商品，展开杯型后 ${distinctDishes.size} 个规格项")
         )
     }
 
@@ -1637,6 +1804,10 @@ object PlatformParsers {
                 if (tSim < 0.58) continue
 
                 val pDiff = abs(a.dish.price - b.dish.price) / max(max(a.dish.price, b.dish.price), 1.0)
+                // 禁止将明确大杯/超大杯与未标杯型的多规格起步价合并
+                if ((a.spec in setOf("大杯", "超大杯", "大份", "超大份") && b.spec.isBlank() && (b.dish.hasMultiSpec || pDiff > 0.05)) ||
+                    (b.spec in setOf("大杯", "超大杯", "大份", "超大份") && a.spec.isBlank() && (a.dish.hasMultiSpec || pDiff > 0.05))
+                ) continue
                 val specCompat = specCompatibility(a.spec, b.spec, pDiff)
                 if (specCompat <= 0.0) continue
                 // 一方未标杯型时要求更高品名相似度，防止串菜

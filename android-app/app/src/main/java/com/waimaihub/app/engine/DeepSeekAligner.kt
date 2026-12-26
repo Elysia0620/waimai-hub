@@ -375,7 +375,7 @@ class DeepSeekAligner(context: Context) {
 
 严格规则：
 1. 必须严格区分杯型/份量/件数（小杯/中杯/大杯/超大杯、小份/中份/大份、2块/3块/5块、单人餐/双人餐/桶等）。明确不同规格绝不合并！
-2. 如果 A 平台标了「中杯」而 B 平台未标杯型（sp为空），只要是同款商品且价格接近（差价<=25%），可以合并并在 note 写「部分平台未标杯型，按默认规格对齐」。
+2. 严禁把「大杯/超大杯/大份」与未标杯型（sp为空）的低价起步价合并！仅当 A 平台标了「中杯/中份」而 B 平台未标杯型且差价<=20%时，才可以合并并在 note 写「部分平台未标杯型，按默认规格对齐」。
 3. 识别各平台别名和营销废话差异（如「【招牌】香辣鸡腿堡」vs「香辣鸡腿汉堡」、「超A芝士葡萄」vs「芝士葡萄果茶」）。
 4. 每组至少包含 2 个不同平台的 id，且同一平台在同组内最多 1 个 id；无法跨平台配对的单身商品不要输出（系统自动保留），以节省输出。
 5. 只输出 JSON：{"merges":[{"name":"干净标准菜名(不含杯型)","spec":"杯型或件数(无则空)","ids":["m1","e2"],"conf":"high|medium","note":""}]}
@@ -434,9 +434,13 @@ class DeepSeekAligner(context: Context) {
             for (id in grp.ids) {
                 val tok = idToToken[id] ?: continue
                 if (platMap.containsKey(tok.platform) || usedIds.contains(id)) continue
-                // 硬护栏：校验已选同组内不允许出现明确冲突的杯型/件数（如大杯 vs 中杯、2块 vs 5块）
+                // 硬护栏：校验已选同组内不允许出现明确冲突的杯型/件数，也不允许把大杯/超大杯与未标杯型的起步价硬凑
+                val bigSpecs = setOf("大杯", "超大杯", "大份", "超大份")
                 val specConflict = pickedTokens.any { prev ->
-                    prev.spec.isNotBlank() && tok.spec.isNotBlank() && prev.spec != tok.spec
+                    val pDiff = kotlin.math.abs(prev.dish.price - tok.dish.price) / kotlin.math.max(kotlin.math.max(prev.dish.price, tok.dish.price), 1.0)
+                    (prev.spec.isNotBlank() && tok.spec.isNotBlank() && prev.spec != tok.spec) ||
+                        (prev.spec in bigSpecs && tok.spec.isBlank() && (tok.dish.hasMultiSpec || pDiff > 0.05)) ||
+                        (tok.spec in bigSpecs && prev.spec.isBlank() && (prev.dish.hasMultiSpec || pDiff > 0.05))
                 }
                 if (specConflict) continue
                 pickedTokens.add(tok)

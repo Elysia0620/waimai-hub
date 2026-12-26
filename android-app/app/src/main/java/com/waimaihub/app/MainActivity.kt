@@ -60,6 +60,7 @@ import com.waimaihub.app.ui.theme.PlatformBrands
 import com.waimaihub.app.ui.theme.WaimaiColors
 import com.waimaihub.app.ui.theme.WaimaiHubTheme
 import com.waimaihub.app.webview.OffscreenWebViewPool
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -220,6 +221,7 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
     var busy by remember { mutableStateOf(false) }
 
     var shops by remember { mutableStateOf<List<AggregatedShop>>(emptyList()) }
+    var lastSearchResp by remember { mutableStateOf<ShopSearchResponse?>(null) }
     var searchPlatformCandidates by remember { mutableStateOf<Map<String, List<PlatformShopCandidate>>>(emptyMap()) }
     var bindingShop by remember { mutableStateOf<AggregatedShop?>(null) }
     var searchHints by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
@@ -232,6 +234,9 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
     var showQuoteOverlay by remember { mutableStateOf(false) }
     var statusMsg by remember { mutableStateOf("") }
     var activeWebViewPlatform by remember { mutableStateOf<String?>(null) }
+    var overlayOpenedAtMs by remember { mutableStateOf(0L) }
+    var overlayWasBlockedOnOpen by remember { mutableStateOf(false) }
+    var overlayResolvedBanner by remember { mutableStateOf(false) }
 
     // 重对齐菜单后按平台 skuId 无缝保留原购物车，不再清空已加购商品
     val remapCartQty: (List<UnifiedMenuItem>, List<UnifiedMenuItem>, Map<String, Int>) -> Map<String, Int> =
@@ -255,14 +260,20 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
             }
         }
 
-    // 打开平台前台浮层：若平台正处于登录/风控/合规校验页，保持原页不跳走
+    // 打开平台前台浮层：优先保持当前验证/登录页；若 API 返回了独立滑块链接则直接跳转该验证页
     val openPlatformDialog: (String) -> Unit = { p ->
         scope.launch {
             val isBlocked = runCatching { webViewPool.isBlockedPage(p) }.getOrDefault(false)
+            val pendingVerify = webViewPool.getPendingVerifyUrl(p)
             val cur = runCatching { webViewPool.getCurrentUrl(p) }.getOrDefault("")
+            overlayOpenedAtMs = System.currentTimeMillis()
+            overlayWasBlockedOnOpen = isBlocked || !pendingVerify.isNullOrBlank()
+            overlayResolvedBanner = false
             activeWebViewPlatform = p
             if (isBlocked) {
                 // 保留当前登录/安全验证页，让用户直接完成操作
+            } else if (!pendingVerify.isNullOrBlank()) {
+                webViewPool.navigate(p, pendingVerify)
             } else if (cur.isBlank() || cur == "about:blank") {
                 webViewPool.navigate(p, OffscreenWebViewPool.HOME_URLS[p] ?: "about:blank")
             } else {
@@ -302,6 +313,7 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                 engineBadge = eng.engineLabel
                 runCatching { eng.searchShops(trimmed, currentLocation) }
                     .onSuccess { resp ->
+                        lastSearchResp = resp
                         shops = resp.shops
                         searchPlatformCandidates = resp.platformCandidates
                         searchHints = resp.platformHints
@@ -1510,13 +1522,31 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
         // ==================== 平台全屏前台浮层（登录 / 切址 / 平台安全验证） ====================
         activeWebViewPlatform?.let { platform ->
             val brand = PlatformBrands.of(platform)
+            // 实时检测登录/滑块验证是否已通过：一旦离开拦截页立即给用户绿色通过提示
+            LaunchedEffect(platform, overlayOpenedAtMs) {
+                while (activeWebViewPlatform == platform) {
+                    delay(900L)
+                    val blockedNow = runCatching { webViewPool.isBlockedPage(platform) }.getOrDefault(false)
+                    if (blockedNow) {
+                        overlayWasBlockedOnOpen = true
+                        overlayResolvedBanner = false
+                    } else if (overlayWasBlockedOnOpen) {
+                        val curU = runCatching { webViewPool.getCurrentUrl(platform) }.getOrDefault("")
+                        if (curU.isNotBlank() && curU != "about:blank") {
+                            overlayResolvedBanner = true
+                        }
+                    }
+                }
+            }
             val closeOverlay: () -> Unit = {
                 val closing = activeWebViewPlatform
+                val openedAt = overlayOpenedAtMs
                 activeWebViewPlatform = null
+                overlayResolvedBanner = false
                 if (closing != null) {
                     val curShopSnapshot = selectedShop
                     val hadMenuIssue = curShopSnapshot != null && menuNotes.any {
-                        it.contains("安全滑块验证") || it.contains("尚未登录")
+                        it.contains("安全滑块验证") || it.contains("尚未登录") || it.contains("冷却")
                     }
                     val hadSearchHint = curShopSnapshot == null && searchHints.containsKey(closing) && keyword.isNotBlank()
                     scope.launch {
@@ -1525,12 +1555,56 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                             statusMsg = "${PlatformBrands.of(closing).shortName}尚未完成登录/验证，已先保留其他平台结果"
                         } else {
                             localEngine.clearPlatformRiskCooldown(closing)
-                            if (hadMenuIssue && curShopSnapshot != null && !busy) {
-                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在补拉菜单..."
-                                enterShop(curShopSnapshot, false)
-                            } else if (hadSearchHint && !busy) {
-                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在重新搜店..."
-                                triggerSearch(keyword)
+                            if (hadMenuIssue && curShopSnapshot != null && !busy && router.preferLocal) {
+                                // 仅单平台补拉菜单，完整保留另两家菜单缓存与用户购物车，避免重刷触发连锁风控
+                                busy = true
+                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在单独补拉该平台菜单..."
+                                val prevItems = menuItems
+                                val ids = curShopSnapshot.platforms.mapValues { it.value.shopId }
+                                runCatching {
+                                    localEngine.fetchMenu(
+                                        shopIds = ids,
+                                        location = currentLocation,
+                                        forceRefresh = true,
+                                        targetPlatforms = setOf(closing),
+                                        reuseRecentSince = openedAt
+                                    )
+                                }.onSuccess { resp ->
+                                    menuItems = resp.items
+                                    menuNotes = resp.notes
+                                    cartQty = remapCartQty(prevItems, resp.items, cartQty)
+                                    quoteResp = null
+                                    showQuoteOverlay = false
+                                    val multiDishCnt = resp.items.count { it.availablePlatforms.size >= 2 }
+                                    statusMsg = "${PlatformBrands.of(closing).shortName}已补齐：共 ${resp.items.size} 道菜（${multiDishCnt}道跨平台对齐）"
+                                }.onFailure {
+                                    statusMsg = "${PlatformBrands.of(closing).shortName}补拉失败：${it.message}"
+                                }
+                                busy = false
+                            } else if (hadSearchHint && !busy && router.preferLocal) {
+                                // 仅单平台补搜门店，绝不重刷另外两家正常平台
+                                busy = true
+                                statusMsg = "${PlatformBrands.of(closing).shortName}已完成处理，正在单独补查该平台门店..."
+                                runCatching {
+                                    localEngine.retryPlatformSearch(
+                                        platform = closing,
+                                        keyword = keyword,
+                                        location = currentLocation,
+                                        previous = lastSearchResp,
+                                        reuseRecentSince = openedAt
+                                    )
+                                }.onSuccess { resp ->
+                                    lastSearchResp = resp
+                                    shops = resp.shops
+                                    searchPlatformCandidates = resp.platformCandidates
+                                    searchHints = resp.platformHints
+                                    searchErrors = resp.errors
+                                    val multiCnt = resp.shops.count { it.matchedCount >= 2 }
+                                    statusMsg = "${PlatformBrands.of(closing).shortName}已同步：共 ${resp.shops.size} 家门店（${multiCnt}家可跨平台比价）"
+                                }.onFailure {
+                                    statusMsg = "${PlatformBrands.of(closing).shortName}补搜失败：${it.message}"
+                                }
+                                busy = false
                             } else if (curShopSnapshot != null) {
                                 statusMsg = "已从${PlatformBrands.of(closing).shortName}返回"
                             }
@@ -1637,8 +1711,11 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                             .padding(horizontal = 14.dp)
                             .padding(bottom = 8.dp),
                         shape = RoundedCornerShape(10.dp),
-                        color = WaimaiColors.WarnAmberSoft,
-                        border = BorderStroke(0.5.dp, WaimaiColors.WarnAmberBorder)
+                        color = if (overlayResolvedBanner) WaimaiColors.DealGreenSoft else WaimaiColors.WarnAmberSoft,
+                        border = BorderStroke(
+                            0.5.dp,
+                            if (overlayResolvedBanner) WaimaiColors.DealGreen else WaimaiColors.WarnAmberBorder
+                        )
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1646,15 +1723,19 @@ fun WaimaiHubScreen(webViewPool: OffscreenWebViewPool) {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.WarningAmber,
+                                imageVector = if (overlayResolvedBanner) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
                                 contentDescription = null,
-                                tint = WaimaiColors.WarnAmber,
+                                tint = if (overlayResolvedBanner) WaimaiColors.DealGreenDark else WaimaiColors.WarnAmber,
                                 modifier = Modifier.size(15.dp)
                             )
                             Text(
-                                text = "在此完成账号登录、切换收货地址或安全验证后，点右上角「完成并返回」即可同步价格",
+                                text = if (overlayResolvedBanner) {
+                                    "验证/登录已通过！点击右上角「完成并返回」即可单独同步${brand.shortName}（不会重刷其他平台）"
+                                } else {
+                                    "在此完成账号登录、切换收货地址或安全验证后，点右上角「完成并返回」即可单独同步价格"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = WaimaiColors.WarnAmberDark
+                                color = if (overlayResolvedBanner) WaimaiColors.DealGreenDark else WaimaiColors.WarnAmberDark
                             )
                         }
                     }

@@ -58,10 +58,25 @@ class LocalWebViewEngine(
     private val menuCacheTtlMs = 5 * 60 * 1000L
     private val riskCooldownMs = 3 * 60 * 1000L
     private val jdCode601Regex = Regex("""["']code["']\s*:\s*["']?601["']?""")
+    private val mtVerifyUrlRegex = Regex("""https?://verify\.meituan\.com[^\s"'\\]+""", RegexOption.IGNORE_CASE)
+    private val eleVerifyUrlRegex = Regex("""["']url["']\s*:\s*["'](https?:[^"']+)["']""", RegexOption.IGNORE_CASE)
 
+    private fun extractVerifyUrlFromBody(platform: String, body: String): String? {
+        if (body.isBlank()) return null
+        return when (platform) {
+            "meituan" -> mtVerifyUrlRegex.find(body)?.value?.replace("\\u0026", "&")?.replace("\\/", "/")
+            "eleme" -> eleVerifyUrlRegex.find(body)?.groupValues?.getOrNull(1)
+                ?.replace("\\u0026", "&")?.replace("\\/", "/")
+            else -> null
+        }
+    }
+
+    /**
+     * 仅解除指定平台的冷却与该平台菜单缓存，绝不清掉其他两个正常平台的搜索/菜单缓存！
+     */
     fun clearPlatformRiskCooldown(platform: String) {
         platformRiskCooldownUntil.remove(platform)
-        searchCache.clear()
+        pool.clearPendingVerifyUrl(platform)
         val prefix = "$platform:"
         menuPlatformCache.keys.filter { it.startsWith(prefix) }.forEach { menuPlatformCache.remove(it) }
     }
@@ -137,6 +152,7 @@ class LocalWebViewEngine(
             }
 
             val eleJob = async {
+                delay(180L)
                 runCatching { searchEleme(kw, location) }
                     .onSuccess { (list, hint) ->
                         byPlatform["eleme"] = list
@@ -154,6 +170,7 @@ class LocalWebViewEngine(
             }
 
             val jdJob = async {
+                delay(360L)
                 runCatching { searchJd(kw) }
                     .onSuccess { (list, hint) ->
                         byPlatform["jd"] = list
@@ -175,31 +192,7 @@ class LocalWebViewEngine(
             jdJob.await()
         }
 
-        val ruleAggregated = PlatformParsers.aggregateShops(byPlatform, kw)
-        val activePlatCount = byPlatform.values.count { it.isNotEmpty() }
-        // 仅在 >=2 平台存在同一品牌尚未归并的分店时才调用 AI 门店对齐（并限制 10s 硬超时），避免无意义拖慢搜店速度
-        val unmergedBrandPlats = mutableMapOf<String, MutableSet<String>>()
-        ruleAggregated.filter { it.matchedCount < activePlatCount }.forEach { grp ->
-            grp.platforms.forEach { (p, cand) ->
-                val b = PlatformParsers.extractShopBrandAndBranch(cand.shopName, kw).brand
-                if (b.isNotBlank()) {
-                    unmergedBrandPlats.getOrPut(b) { mutableSetOf() }.add(p)
-                }
-            }
-        }
-        val hasMergeableSameBrand = activePlatCount >= 2 && unmergedBrandPlats.values.any { it.size >= 2 }
-        val aggregated = if (hasMergeableSameBrand && deepSeekAligner?.loadConfig()?.isReady == true) {
-            val aiShops = kotlinx.coroutines.withTimeoutOrNull(10000L) {
-                deepSeekAligner.alignShops(kw, byPlatform)
-            }
-            if (aiShops != null && aiShops.first.isNotEmpty()) {
-                aiShops.first
-            } else {
-                ruleAggregated
-            }
-        } else {
-            ruleAggregated
-        }
+        val aggregated = aggregateAndOptionallyAiAlignShops(kw, byPlatform)
 
         val resp = ShopSearchResponse(
             elapsedMs = System.currentTimeMillis() - t0,
@@ -217,50 +210,173 @@ class LocalWebViewEngine(
         return resp
     }
 
-    private suspend fun searchMeituan(keyword: String): Pair<List<PlatformShopCandidate>, String?> {
+    private suspend fun aggregateAndOptionallyAiAlignShops(
+        kw: String,
+        byPlatform: Map<String, List<PlatformShopCandidate>>
+    ): List<AggregatedShop> {
+        val ruleAggregated = PlatformParsers.aggregateShops(byPlatform, kw)
+        val activePlatCount = byPlatform.values.count { it.isNotEmpty() }
+        // 仅在 >=2 平台存在同一品牌尚未归并的分店时才调用 AI 门店对齐（并限制 10s 硬超时），避免无意义拖慢搜店速度
+        val unmergedBrandPlats = mutableMapOf<String, MutableSet<String>>()
+        ruleAggregated.filter { it.matchedCount < activePlatCount }.forEach { grp ->
+            grp.platforms.forEach { (p, cand) ->
+                val b = PlatformParsers.extractShopBrandAndBranch(cand.shopName, kw).brand
+                if (b.isNotBlank()) {
+                    unmergedBrandPlats.getOrPut(b) { mutableSetOf() }.add(p)
+                }
+            }
+        }
+        val hasMergeableSameBrand = activePlatCount >= 2 && unmergedBrandPlats.values.any { it.size >= 2 }
+        return if (hasMergeableSameBrand && deepSeekAligner?.loadConfig()?.isReady == true) {
+            val aiShops = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                deepSeekAligner.alignShops(kw, byPlatform)
+            }
+            if (aiShops != null && aiShops.first.isNotEmpty()) aiShops.first else ruleAggregated
+        } else {
+            ruleAggregated
+        }
+    }
+
+    /**
+     * 单平台精准补搜：用户完成某一家平台的登录或滑块验证返回后，只重查这一家（并优先复用刚在验证页自动加载出的 API 数据），
+     * 完整保留另外两家正常平台的门店结果，彻底杜绝「验证一家、重刷三家导致另两家也掉进验证码」的死循环。
+     */
+    suspend fun retryPlatformSearch(
+        platform: String,
+        keyword: String,
+        location: GeoLocation,
+        previous: ShopSearchResponse?,
+        reuseRecentSince: Long = 0L
+    ): ShopSearchResponse {
+        val kw = keyword.trim()
+        if (kw.isBlank() || previous == null) {
+            return searchShops(kw, location)
+        }
+        val t0 = System.currentTimeMillis()
+        pool.updateLocation(location.lat, location.lng)
+
+        val byPlatform = LinkedHashMap<String, List<PlatformShopCandidate>>(previous.platformCandidates)
+        val hints = LinkedHashMap<String, String>(previous.platformHints)
+        val errors = LinkedHashMap<String, String>(previous.errors)
+        hints.remove(platform)
+        errors.remove(platform)
+
+        runCatching {
+            when (platform) {
+                "meituan" -> searchMeituan(kw, reuseRecentSince)
+                "eleme" -> searchEleme(kw, location, reuseRecentSince)
+                "jd" -> searchJd(kw, reuseRecentSince)
+                else -> emptyList<PlatformShopCandidate>() to null
+            }
+        }.onSuccess { (list, hint) ->
+            byPlatform[platform] = list
+            list.forEach { shopCache[cacheKey(platform, it.shopId)] = it }
+            if (!hint.isNullOrBlank()) {
+                hints[platform] = hint
+            } else if (list.isEmpty()) {
+                hints[platform] = "${platformCn(platform)}暂未返回门店，可点上方『${platformCn(platform)}』检查定位"
+            }
+        }.onFailure {
+            Log.w(tag, "$platform single retry failed", it)
+            errors[platform] = it.message ?: "${platformCn(platform)}检索超时"
+        }
+
+        val aggregated = aggregateAndOptionallyAiAlignShops(kw, byPlatform)
+        val resp = ShopSearchResponse(
+            elapsedMs = System.currentTimeMillis() - t0,
+            shops = aggregated,
+            errors = errors.toMap(),
+            platformHints = hints.toMap(),
+            platformCandidates = byPlatform.toMap()
+        )
+        val sKey = "${kw.lowercase()}|${"%.3f".format(location.lat)}|${"%.3f".format(location.lng)}"
+        if (aggregated.isNotEmpty() && hints.values.none {
+                it.contains("验证") || it.contains("限流") || it.contains("风控") || it.contains("尚未登录")
+            }
+        ) {
+            searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
+        }
+        return resp
+    }
+
+    private suspend fun searchMeituan(keyword: String, reuseRecentSince: Long = 0L): Pair<List<PlatformShopCandidate>, String?> {
         if (isInRiskCooldown("meituan")) {
-            return emptyList<PlatformShopCandidate>() to "美团处于安全验证冷却保护中，请点「去处理」完成验证后即自动恢复"
+            return emptyList<PlatformShopCandidate>() to "美团处于安全验证冷却保护中，请点「去验证」完成验证后即自动恢复"
+        }
+        // 若用户刚在验证浮层滑完滑块，页面自动回跳并已抓到 globalpage 有效响应，直接零导航复用！
+        if (reuseRecentSince > 0L) {
+            val recent = pool.findRecentApi("meituan", reuseRecentSince) { ev ->
+                ev.url.contains("openh5/search/globalpage", ignoreCase = true) && !ev.body.contains("verify.meituan.com")
+            }
+            if (recent != null) {
+                val parsed = PlatformParsers.parseMeituanSearch(recent.body)
+                if (parsed.isNotEmpty()) {
+                    pool.clearPendingVerifyUrl("meituan")
+                    return parsed to null
+                }
+            }
         }
         val since = System.currentTimeMillis()
         val enc = urlEncode(keyword)
         val searchUrl = "https://h5.waimai.meituan.com/waimai/mindex/searchresults" +
             "?queryType=12002&keyword=$enc&entranceId=0&qwTypeId=11002&mode=search"
         pool.navigate("meituan", searchUrl)
-        val ev = pool.awaitNextApi("meituan", since, 3500L) { url ->
+        val ev = pool.awaitNextApi("meituan", since, 3800L) { url ->
             url.contains("openh5/search/globalpage", ignoreCase = true)
         }
         if (ev != null) {
             if (ev.body.contains("verify.meituan.com")) {
+                pool.setPendingVerifyUrl("meituan", extractVerifyUrlFromBody("meituan", ev.body))
                 markRiskCooldown("meituan")
-                return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去处理」完成验证后返回即可继续"
+                return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复美团"
             }
             val fromApi = PlatformParsers.parseMeituanSearch(ev.body)
-            if (fromApi.isNotEmpty()) return fromApi to null
+            if (fromApi.isNotEmpty()) {
+                pool.clearPendingVerifyUrl("meituan")
+                return fromApi to null
+            }
         }
         if (pool.isLoginPage("meituan")) {
             return emptyList<PlatformShopCandidate>() to "美团尚未登录，点「去登录」完成后即可同步美团价格"
         }
         if (pool.isRiskPage("meituan")) {
             markRiskCooldown("meituan")
-            return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可继续"
+            return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复美团"
         }
         val safeKw = jsEscape(keyword)
         repeat(5) { attempt ->
             val rawDom = pool.evalJs("meituan", "window.__waimaiExtractMeituanSearch('$safeKw')")
             val fromDom = PlatformParsers.parseMeituanDomSearch(rawDom)
-            if (fromDom.isNotEmpty()) return fromDom to null
+            if (fromDom.isNotEmpty()) {
+                pool.clearPendingVerifyUrl("meituan")
+                return fromDom to null
+            }
             if (pool.isRiskPage("meituan")) {
                 markRiskCooldown("meituan")
-                return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去处理」完成验证后返回即可继续"
+                return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复美团"
             }
             delay(if (attempt == 0) 900L else 800L)
         }
         return emptyList<PlatformShopCandidate>() to null
     }
 
-    private suspend fun searchEleme(keyword: String, location: GeoLocation): Pair<List<PlatformShopCandidate>, String?> {
+    private suspend fun searchEleme(keyword: String, location: GeoLocation, reuseRecentSince: Long = 0L): Pair<List<PlatformShopCandidate>, String?> {
         if (isInRiskCooldown("eleme")) {
-            return emptyList<PlatformShopCandidate>() to "饿了么处于安全验证冷却保护中，请点「去处理」完成验证后即自动恢复"
+            return emptyList<PlatformShopCandidate>() to "饿了么处于安全验证冷却保护中，请点「去验证」完成验证后即自动恢复"
+        }
+        if (reuseRecentSince > 0L) {
+            val recent = pool.findRecentApi("eleme", reuseRecentSince) { ev ->
+                ev.url.contains("elemetinyapprecommend.recommend", ignoreCase = true) &&
+                    ev.body.contains("\"restaurant\"") &&
+                    !ev.body.contains("rgv587_flag")
+            }
+            if (recent != null) {
+                val parsed = PlatformParsers.parseElemeMtopSearch(recent.body)
+                if (parsed.isNotEmpty()) {
+                    pool.clearPendingVerifyUrl("eleme")
+                    return parsed to null
+                }
+            }
         }
         val since = System.currentTimeMillis()
         val enc = urlEncode(keyword)
@@ -275,18 +391,22 @@ class LocalWebViewEngine(
         }
         if (ev != null) {
             if (ev.body.contains("rgv587_flag") || ev.body.contains("FAIL_SYS_USER_VALIDATE")) {
+                pool.setPendingVerifyUrl("eleme", extractVerifyUrlFromBody("eleme", ev.body))
                 markRiskCooldown("eleme")
-                return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去处理」完成验证后返回即可继续"
+                return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复饿了么"
             }
             val fromMtop = PlatformParsers.parseElemeMtopSearch(ev.body)
-            if (fromMtop.isNotEmpty()) return fromMtop to null
+            if (fromMtop.isNotEmpty()) {
+                pool.clearPendingVerifyUrl("eleme")
+                return fromMtop to null
+            }
         }
         if (pool.isLoginPage("eleme")) {
             return emptyList<PlatformShopCandidate>() to "饿了么尚未登录，点「去登录」完成后即可同步饿了么价格"
         }
         if (pool.isRiskPage("eleme")) {
             markRiskCooldown("eleme")
-            return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去验证」完成验证后返回即可继续"
+            return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复饿了么"
         }
         val safeKw = jsEscape(keyword)
         val rawDom = pool.evalJs("eleme", "window.__waimaiExtractElemeSearch('$safeKw')")
@@ -296,19 +416,38 @@ class LocalWebViewEngine(
     private suspend fun isJdRiskPage(): Boolean = pool.isRiskPage("jd")
     private suspend fun isJdLoginPage(): Boolean = pool.isLoginPage("jd")
 
-    private suspend fun searchJd(keyword: String): Pair<List<PlatformShopCandidate>, String?> {
-        val riskHint = "京东需要安全滑块验证，点「去验证」完成拼图后返回即可同步京东价格"
+    private suspend fun searchJd(keyword: String, reuseRecentSince: Long = 0L): Pair<List<PlatformShopCandidate>, String?> {
+        val riskHint = "京东需要安全滑块验证，点「去验证」完成拼图后返回即可单独同步京东价格"
         val loginHint = "京东尚未登录，点「去登录」登录京东账号后即可同步京东价格"
-        if (isInRiskCooldown("jd")) {
-            val coolMsg = if (isJdLoginPage()) loginHint else "京东处于安全校验冷却中，点「去验证」完成验证后即自动解锁"
-            return emptyList<PlatformShopCandidate>() to coolMsg
-        }
+        val hasCookie = pool.hasLoginCookie("jd")
+
         if (isJdLoginPage()) {
             return emptyList<PlatformShopCandidate>() to loginHint
         }
-        if (isJdRiskPage()) {
+        if (!hasCookie) {
+            // 未持有 pt_key/pt_pin 时绝不误给 3 分钟风控冷却，也无需空等 risk_handler -> plogin 重定向
+            if (isJdRiskPage()) return emptyList<PlatformShopCandidate>() to loginHint
+        }
+        if (isInRiskCooldown("jd")) {
+            val coolMsg = if (!hasCookie || isJdLoginPage()) loginHint else "京东处于安全校验冷却中，点「去验证」完成验证后即自动解锁"
+            return emptyList<PlatformShopCandidate>() to coolMsg
+        }
+        if (hasCookie && isJdRiskPage()) {
             markRiskCooldown("jd")
             return emptyList<PlatformShopCandidate>() to riskHint
+        }
+
+        if (reuseRecentSince > 0L) {
+            val recent = pool.findRecentApi("jd", reuseRecentSince) { ev ->
+                ev.url.contains("search_lbsChannelSearch", ignoreCase = true)
+            }
+            if (recent != null) {
+                val (parsed, baseH) = PlatformParsers.parseJdSearch(recent.body)
+                if (parsed.isNotEmpty()) {
+                    pool.clearPendingVerifyUrl("jd")
+                    return parsed to baseH
+                }
+            }
         }
 
         val since = System.currentTimeMillis()
@@ -317,20 +456,35 @@ class LocalWebViewEngine(
             "?keyword=$enc&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D"
         pool.navigate("jd", searchUrl)
 
-        // 并发等待搜索响应与登录/风控跳转，一旦跳到登录页或 risk_handler 立刻提前结束，绝不空等 9.5 秒
+        // 并发等待搜索响应与登录/风控跳转；若未登录且途径 risk_handler，等待跳转稳定至 plogin，绝不误判为风控滑块
         val ev = coroutineScope {
             val def = async {
-                pool.awaitNextApi("jd", since, 9500L) { url ->
+                pool.awaitNextApi("jd", since, 9000L) { url ->
                     url.contains("search_lbsChannelSearch", ignoreCase = true)
                 }
             }
             var waited = 0L
-            while (def.isActive && waited < 9500L) {
+            while (def.isActive && waited < 9000L) {
                 delay(350L)
                 waited += 350L
-                if (isJdLoginPage() || isJdRiskPage()) {
+                if (isJdLoginPage()) {
                     def.cancel()
                     break
+                }
+                if (isJdRiskPage()) {
+                    if (!pool.hasLoginCookie("jd")) {
+                        // 给 1.2s 让 risk_handler 自动 302 落到 plogin，再中止等待
+                        delay(1200L)
+                        def.cancel()
+                        break
+                    } else {
+                        // 已登录态遇到 risk_handler，先观察 1.2s 确认是否自动通过或跳 plogin
+                        delay(1200L)
+                        if (isJdLoginPage() || isJdRiskPage()) {
+                            def.cancel()
+                            break
+                        }
+                    }
                 }
             }
             if (def.isCancelled) null else runCatching { def.await() }.getOrNull()
@@ -340,6 +494,9 @@ class LocalWebViewEngine(
             return emptyList<PlatformShopCandidate>() to loginHint
         }
         if (isJdRiskPage()) {
+            if (!pool.hasLoginCookie("jd")) {
+                return emptyList<PlatformShopCandidate>() to loginHint
+            }
             markRiskCooldown("jd")
             return emptyList<PlatformShopCandidate>() to riskHint
         }
@@ -350,8 +507,10 @@ class LocalWebViewEngine(
             emptyList<PlatformShopCandidate>() to null
         }
 
-        // 若搜索接口返回空包（典型为京东未登录前先回 522B 空 JSON，约 500~900ms 后页面 JS 才重定向到 plogin），稍等片刻再检测跳转，防止误报地址错误
         if (shops.isEmpty() && baseHint.isNullOrBlank()) {
+            if (!pool.hasLoginCookie("jd")) {
+                return emptyList<PlatformShopCandidate>() to loginHint
+            }
             delay(850L)
             if (isJdLoginPage()) {
                 return emptyList<PlatformShopCandidate>() to loginHint
@@ -372,12 +531,12 @@ class LocalWebViewEngine(
         val jdRiskBlocked = inspectObj?.get("riskBlocked")?.jsonPrimitive?.booleanOrNull == true
         val jdRiskReason = inspectObj?.get("riskReason")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
-        if (jdLoginRequired) {
+        if (jdLoginRequired || (!pool.hasLoginCookie("jd") && shops.isEmpty())) {
             return shops to loginHint
         }
         if (jdRiskBlocked) {
             markRiskCooldown("jd")
-            return shops to "京东需要安全滑块验证（${jdRiskReason.ifBlank { "合规安全校验" }}）：点「去验证」完成验证后点「完成并返回」即可解锁"
+            return shops to "京东需要安全滑块验证（${jdRiskReason.ifBlank { "合规安全校验" }}）：点「去验证」完成验证后点「完成并返回」即可单独解锁"
         }
         if (baseHint != null && (baseHint.contains("601") || baseHint.contains("安全限流"))) {
             markRiskCooldown("jd")
@@ -425,16 +584,22 @@ class LocalWebViewEngine(
     suspend fun fetchMenu(
         shopIds: Map<String, String>,
         location: GeoLocation,
-        forceRefresh: Boolean
+        forceRefresh: Boolean,
+        targetPlatforms: Set<String>? = null,
+        reuseRecentSince: Long = 0L
     ): MenuResponse {
         data class MenuPart(val platform: String, val dishes: List<PlatformDish>, val notes: List<String>, val fromCache: Boolean = false)
 
         val now = System.currentTimeMillis()
         if (forceRefresh) {
-            shopIds.forEach { (p, sid) -> menuPlatformCache.remove(cacheKey(p, sid)) }
+            shopIds.forEach { (p, sid) ->
+                if (targetPlatforms == null || p in targetPlatforms) {
+                    menuPlatformCache.remove(cacheKey(p, sid))
+                }
+            }
         }
 
-        // 三家平台并发拉取整店菜单（已完整拉取的平台 5 分钟内直接复用缓存，既降风控又提速）
+        // 三家平台并发拉取整店菜单（支持仅补拉指定单平台，其余平台秒读本地缓存绝不重复请求防风控）
         val parts = coroutineScope {
             val mtDef = async {
                 val pNotes = mutableListOf<String>()
@@ -443,17 +608,21 @@ class LocalWebViewEngine(
                 var hitCache = false
                 if (sid != null) {
                     val cKey = cacheKey("meituan", sid)
-                    val mem = if (!forceRefresh) menuPlatformCache[cKey]?.takeIf { now - it.timestamp < menuCacheTtlMs } else null
+                    val skipFetch = targetPlatforms != null && "meituan" !in targetPlatforms
+                    val mem = if (!forceRefresh || skipFetch) menuPlatformCache[cKey]?.takeIf { skipFetch || now - it.timestamp < menuCacheTtlMs } else null
                     val cached = shopCache[cKey]
-                    if (mem != null) {
+                    if (skipFetch && mem == null && !lastMenuByPlatform["meituan"].isNullOrEmpty()) {
+                        mtList.addAll(lastMenuByPlatform["meituan"]!!)
+                        hitCache = true
+                    } else if (mem != null) {
                         mtList.addAll(mem.dishes)
-                        pNotes.add("美团菜单命中 5 分钟缓存（${mem.dishes.size} 项）")
+                        if (!skipFetch) pNotes.add("美团菜单命中 5 分钟缓存（${mem.dishes.size} 项）")
                         hitCache = true
                     } else if (cached != null) {
                         mtList.addAll(cached.previewDishes)
                         if (isInRiskCooldown("meituan") || pool.isRiskPage("meituan")) {
                             markRiskCooldown("meituan")
-                            pNotes.add("美团需要安全滑块验证：请在弹出的美团窗口完成验证后点「完成并返回」，系统将自动补拉美团菜单")
+                            pNotes.add("美团需要安全滑块验证：点「去美团验证」完成滑块后点「完成并返回」即可单独补拉美团菜单")
                         } else {
                             // 必须在美团 menu 页上下文调 openh5/v2/poi/food，避免在 searchresults 页上收到 code=1
                             val targetMenuUrl = cached.shopUrl?.takeIf { it.contains("/waimai/mindex/menu") }
@@ -462,7 +631,6 @@ class LocalWebViewEngine(
                             val alreadyOnMenu = curMtUrl.contains("/waimai/mindex/menu") && curMtUrl.contains(sid)
                             if (!alreadyOnMenu) {
                                 pool.navigate("meituan", targetMenuUrl)
-                                // 轮询等待 H5guard 就绪（通常 1.0~1.8 秒），替代死等 3.2 秒
                                 var waited = 0L
                                 while (waited < 3600L) {
                                     delay(350L)
@@ -488,7 +656,7 @@ class LocalWebViewEngine(
                                 mtRiskHit = true
                             } else {
                                 repeat(2) { attempt ->
-                                    if (!mtRiskHit && !mtLoginHit && (full == null || full!!.dishes.size < 5)) {
+                                    if (!mtRiskHit && !mtLoginHit && (full == null || full!!.dishes.isEmpty())) {
                                         if (attempt > 0) {
                                             if (pool.isRiskPage("meituan")) {
                                                 mtRiskHit = true
@@ -501,22 +669,23 @@ class LocalWebViewEngine(
                                             delay(900L)
                                         }
                                         val raw = runCatching {
-                                            pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 20000L)
+                                            pool.invokeAction("meituan", "fetchMeituanFullMenu", payload, 22000L)
                                         }.getOrElse { e ->
                                             failReason = e.message ?: "调用超时"
                                             null
                                         }
                                         if (raw != null && (raw.contains("verify.meituan.com") || raw.contains("yoda") || raw.contains("\"riskHit\":true") || raw.contains("risk_blocked"))) {
+                                            extractVerifyUrlFromBody("meituan", raw)?.let { pool.setPendingVerifyUrl("meituan", it) }
                                             mtRiskHit = true
                                         }
                                         if (raw != null && (raw.contains("\"loginHit\":true") || raw.contains("login_required"))) {
                                             mtLoginHit = true
                                         }
-                                        if (!mtRiskHit && !mtLoginHit && raw != null) {
+                                        if (!mtLoginHit && raw != null) {
                                             val parsed = runCatching { PlatformParsers.parseMeituanFullMenu(raw) }.getOrNull()
-                                            if (parsed != null && parsed.dishes.size >= 5) {
+                                            if (parsed != null && parsed.dishes.isNotEmpty()) {
                                                 full = parsed
-                                            } else {
+                                            } else if (!mtRiskHit) {
                                                 failReason = parsed?.notes?.firstOrNull() ?: failReason.ifBlank { "整店菜单响应为空" }
                                             }
                                         }
@@ -525,12 +694,14 @@ class LocalWebViewEngine(
                             }
 
                             val okFull = full
-                            if (okFull != null && okFull.dishes.size >= 5) {
+                            if (okFull != null && okFull.dishes.isNotEmpty()) {
                                 mtList.clear()
                                 mtList.addAll(okFull.dishes)
                                 pNotes.addAll(okFull.notes)
                                 if (mtRiskHit) {
                                     pNotes.add("美团部分后续分类触发限流，已保留已抓取的 ${okFull.dishes.size} 项商品")
+                                } else {
+                                    pool.clearPendingVerifyUrl("meituan")
                                 }
                                 val joinedPoiDiscounts = okFull.poiDiscountTexts.joinToString(" ")
                                 val extraFr = PlatformParsers.parseFullReductionsFromText(joinedPoiDiscounts)
@@ -549,10 +720,10 @@ class LocalWebViewEngine(
                                 shopCache[cKey] = updatedShop
                                 menuPlatformCache[cKey] = CachedPlatformMenu(okFull.dishes, okFull.notes, System.currentTimeMillis())
                             } else if (mtLoginHit || pool.isLoginPage("meituan")) {
-                                pNotes.add("美团尚未登录：点「去美团登录」登录后返回即可自动补拉美团菜单")
+                                pNotes.add("美团尚未登录：点「去美团登录」登录后返回即可单独补拉美团菜单")
                             } else if (mtRiskHit || pool.isRiskPage("meituan")) {
                                 markRiskCooldown("meituan")
-                                pNotes.add("美团需要安全滑块验证：点「去美团验证」完成滑块后点「完成并返回」即可补齐美团整店菜单")
+                                pNotes.add("美团需要安全滑块验证：点「去美团验证」完成滑块后点「完成并返回」即可单独补齐美团整店菜单")
                             } else {
                                 pNotes.add("美团整店菜单暂未完整返回（$failReason），已先用预览热销菜兜底；点全网比价会自动补查所选单品")
                             }
@@ -569,38 +740,81 @@ class LocalWebViewEngine(
                 var hitCache = false
                 if (sid != null) {
                     val cKey = cacheKey("eleme", sid)
-                    val mem = if (!forceRefresh) menuPlatformCache[cKey]?.takeIf { now - it.timestamp < menuCacheTtlMs } else null
+                    val skipFetch = targetPlatforms != null && "eleme" !in targetPlatforms
+                    val mem = if (!forceRefresh || skipFetch) menuPlatformCache[cKey]?.takeIf { skipFetch || now - it.timestamp < menuCacheTtlMs } else null
                     val cached = shopCache[cKey]
-                    if (mem != null) {
+                    if (skipFetch && mem == null && !lastMenuByPlatform["eleme"].isNullOrEmpty()) {
+                        eleList.addAll(lastMenuByPlatform["eleme"]!!)
+                        hitCache = true
+                    } else if (mem != null) {
                         eleList.addAll(mem.dishes)
-                        pNotes.add("饿了么菜单命中 5 分钟缓存（${mem.dishes.size} 项）")
+                        if (!skipFetch) pNotes.add("饿了么菜单命中 5 分钟缓存（${mem.dishes.size} 项）")
                         hitCache = true
                     } else if (cached != null) {
                         eleList.addAll(cached.previewDishes)
                         if (isInRiskCooldown("eleme") || pool.isRiskPage("eleme")) {
                             markRiskCooldown("eleme")
-                            pNotes.add("饿了么需要安全滑块验证：请在弹出的饿了么窗口完成验证后点「完成并返回」，系统将自动补拉饿了么菜单")
+                            pNotes.add("饿了么需要安全滑块验证：点「去饿了么验证」完成滑块后点「完成并返回」即可单独补拉饿了么菜单")
                         } else {
-                            val storeUrl = if (cached.shopUrl?.startsWith("https://h5.ele.me/") == true) {
-                                cached.shopUrl!!
-                            } else {
-                                "https://h5.ele.me/2021001185671035/pages/ele-takeout-index/ele-takeout-index?shopId=${urlEncode(sid)}"
-                            }
                             val since = System.currentTimeMillis()
-                            pool.navigate("eleme", storeUrl)
-                            val ev = pool.awaitNextApi("eleme", since, 13000L) { u ->
-                                u.contains("store.detail.body.query.v2", ignoreCase = true)
+                            // 若用户刚在验证浮层通过滑块并自动加载了门店 body，直接零导航复用！
+                            var ev = if (reuseRecentSince > 0L) {
+                                pool.findRecentApi("eleme", reuseRecentSince) { e ->
+                                    e.url.contains("store.detail.body.query.v2", ignoreCase = true) &&
+                                        !e.body.contains("rgv587_flag")
+                                }
+                            } else null
+                            if (ev == null) {
+                                val storeUrl = if (cached.shopUrl?.startsWith("https://h5.ele.me/") == true) {
+                                    cached.shopUrl!!
+                                } else {
+                                    "https://h5.ele.me/2021001185671035/pages/ele-takeout-index/ele-takeout-index?shopId=${urlEncode(sid)}"
+                                }
+                                pool.navigate("eleme", storeUrl)
+                                ev = pool.awaitNextApi("eleme", since, 13000L) { u ->
+                                    u.contains("store.detail.body.query.v2", ignoreCase = true)
+                                }
                             }
                             val eleRiskBody = ev != null && (ev.body.contains("rgv587_flag") || ev.body.contains("FAIL_SYS_USER_VALIDATE"))
+                            if (eleRiskBody && ev != null) {
+                                extractVerifyUrlFromBody("eleme", ev.body)?.let { pool.setPendingVerifyUrl("eleme", it) }
+                            }
                             val parsed = if (eleRiskBody) null else ev?.let { e -> runCatching { PlatformParsers.parseElemeStoreMenu(e.body) }.getOrNull() }
-                            if (parsed != null && parsed.dishes.size >= 10) {
+                            if (parsed != null && parsed.dishes.isNotEmpty()) {
+                                pool.clearPendingVerifyUrl("eleme")
                                 eleList.clear()
                                 eleList.addAll(parsed.dishes)
                                 pNotes.addAll(parsed.notes)
+                                // 同步解析已随进店到达的 store.detail.head.query.v2，合并饿了么店头满减（如 25减5、28减10）与红包
+                                val headSince = if (reuseRecentSince > 0L) minOf(since, reuseRecentSince) - 2000L else since - 2000L
+                                val headEv = pool.findRecentApi("eleme", headSince) { e ->
+                                    e.url.contains("store.detail.head.query.v2", ignoreCase = true)
+                                } ?: pool.awaitNextApi("eleme", headSince, 1200L) { u ->
+                                    u.contains("store.detail.head.query.v2", ignoreCase = true)
+                                }
+                                if (headEv != null) {
+                                    val headPromo = runCatching { PlatformParsers.parseElemeStoreHead(headEv.body) }.getOrNull()
+                                    if (headPromo != null) {
+                                        val curShop = shopCache[cKey] ?: cached
+                                        val mergedFr = (curShop.fullReductions + headPromo.fullReductions)
+                                            .distinctBy { "${it.threshold}_${it.discount}" }
+                                            .sortedBy { it.threshold }
+                                        val mergedCp = (curShop.coupons + headPromo.coupons)
+                                            .distinctBy { "${it.threshold}_${it.discount}" }
+                                        val mergedTags = (curShop.promoTags + headPromo.promoTags).distinct().take(8)
+                                        shopCache[cKey] = curShop.copy(
+                                            fullReductions = mergedFr,
+                                            coupons = mergedCp,
+                                            promoTags = mergedTags,
+                                            minOrderPrice = headPromo.minOrderPrice?.takeIf { it > 0 } ?: curShop.minOrderPrice,
+                                            baseDeliveryFee = headPromo.baseDeliveryFee ?: curShop.baseDeliveryFee
+                                        )
+                                    }
+                                }
                                 menuPlatformCache[cKey] = CachedPlatformMenu(parsed.dishes, parsed.notes, System.currentTimeMillis())
                             } else if (eleRiskBody || pool.isRiskPage("eleme")) {
                                 markRiskCooldown("eleme")
-                                pNotes.add("饿了么需要安全滑块验证：请在弹出的饿了么窗口完成验证后点「完成并返回」，系统将自动补拉饿了么菜单")
+                                pNotes.add("饿了么需要安全滑块验证：点「去饿了么验证」完成滑块后点「完成并返回」即可单独补拉饿了么菜单")
                             } else {
                                 pNotes.add("饿了么整店菜单暂未完整返回，已先用预览热销菜兜底；点全网比价会自动补查所选单品")
                             }
@@ -617,19 +831,23 @@ class LocalWebViewEngine(
                 var hitCache = false
                 if (sid != null) {
                     val cKey = cacheKey("jd", sid)
-                    val mem = if (!forceRefresh) menuPlatformCache[cKey]?.takeIf { now - it.timestamp < menuCacheTtlMs } else null
+                    val skipFetch = targetPlatforms != null && "jd" !in targetPlatforms
+                    val mem = if (!forceRefresh || skipFetch) menuPlatformCache[cKey]?.takeIf { skipFetch || now - it.timestamp < menuCacheTtlMs } else null
                     val cached = shopCache[cKey]
-                    if (mem != null) {
+                    if (skipFetch && mem == null && !lastMenuByPlatform["jd"].isNullOrEmpty()) {
+                        jdList = lastMenuByPlatform["jd"]!!.toList()
+                        hitCache = true
+                    } else if (mem != null) {
                         jdList = mem.dishes
-                        pNotes.add("京东菜单命中 5 分钟缓存（${mem.dishes.size} 项，免重复进店防风控）")
+                        if (!skipFetch) pNotes.add("京东菜单命中 5 分钟缓存（${mem.dishes.size} 项，免重复进店防风控）")
                         hitCache = true
                     } else if (cached != null) {
                         jdList = cached.previewDishes
-                        if (isJdLoginPage()) {
-                            pNotes.add("京东尚未登录：点「去登录」登录后返回即可自动补拉京东菜单")
+                        if (!pool.hasLoginCookie("jd") || isJdLoginPage()) {
+                            pNotes.add("京东尚未登录：点「去京东登录」登录后返回即可单独补拉京东菜单")
                         } else if (isInRiskCooldown("jd") || isJdRiskPage()) {
                             markRiskCooldown("jd")
-                            pNotes.add("京东需要安全滑块验证：点「去验证」完成拼图后返回即可补拉京东菜单")
+                            pNotes.add("京东需要安全滑块验证：点「去京东验证」完成拼图后返回即可单独补拉京东菜单")
                         } else {
                             val fullJdMap = LinkedHashMap<String, PlatformDish>()
                             var blocked601 = false

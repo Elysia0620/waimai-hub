@@ -259,11 +259,25 @@ fun QuoteResultOverlay(
                                     color = WaimaiColors.TextPrimary
                                 )
                                 okResults.forEach { r ->
-                                    val price = r.breakdown!!.finalPrice
+                                    val bd = r.breakdown!!
+                                    val price = bd.finalPrice
                                     val isBest = r.platform == resp.cheapestPlatform
+                                    val belowGap = bd.belowMinOrderGap
                                     val diff = (price - minPrice).coerceAtLeast(0.0)
                                     val ratio = (price / max(maxPrice, 0.01)).toFloat().coerceIn(0.18f, 1f)
                                     val brand = PlatformBrands.of(r.platform)
+                                    val barTag = when {
+                                        isBest && belowGap > 0.005 -> "最低(差¥${formatMoney(belowGap)}起送)"
+                                        isBest -> "最省"
+                                        belowGap > 0.005 -> "差¥${formatMoney(belowGap)}起送"
+                                        price < minPrice - 0.005 -> "低¥${formatMoneyFixed2(minPrice - price)}"
+                                        else -> "+¥${formatMoneyFixed2(diff)}"
+                                    }
+                                    val barTagColor = when {
+                                        isBest -> WaimaiColors.DealGreenDark
+                                        belowGap > 0.005 -> WaimaiColors.WarnAmberDark
+                                        else -> WaimaiColors.TextTertiary
+                                    }
 
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Row(
@@ -292,10 +306,10 @@ fun QuoteResultOverlay(
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 Text(
-                                                    text = if (isBest) "最省" else "+¥${formatMoneyFixed2(diff)}",
+                                                    text = barTag,
                                                     style = MaterialTheme.typography.labelSmall,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = if (isBest) WaimaiColors.DealGreenDark else WaimaiColors.TextTertiary
+                                                    color = barTagColor
                                                 )
                                                 Text(
                                                     text = "¥${formatMoneyFixed2(price)}",

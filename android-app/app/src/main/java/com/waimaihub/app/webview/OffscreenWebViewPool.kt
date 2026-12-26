@@ -54,6 +54,8 @@ class OffscreenWebViewPool(private val context: Context) {
 
     private val webViews = ConcurrentHashMap<String, WebView>()
     private val pending = ConcurrentHashMap<String, PendingAction>()
+    private val pendingVerifyUrls = ConcurrentHashMap<String, String>()
+    private val recentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedDeque<CapturedApiEvent>>()
     private val _capturedEvents = MutableSharedFlow<CapturedApiEvent>(replay = 24, extraBufferCapacity = 128)
     val capturedEvents: SharedFlow<CapturedApiEvent> = _capturedEvents
 
@@ -74,9 +76,63 @@ class OffscreenWebViewPool(private val context: Context) {
     fun updateLocation(lat: Double, lng: Double) {
         currentLat = lat
         currentLng = lng
-        val js = "window.__WAIMAI_GEO__ = { lat: $lat, lng: $lng };"
+        val js = "try{Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$lat,lng:$lng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_GEO__={lat:$lat,lng:$lng};}"
         webViews.values.forEach { wv ->
             wv.post { wv.evaluateJavascript(js, null) }
+        }
+    }
+
+    fun setPendingVerifyUrl(platform: String, url: String?) {
+        val clean = url?.trim().orEmpty()
+        if (clean.startsWith("http://") || clean.startsWith("https://")) {
+            pendingVerifyUrls[platform] = clean
+        } else {
+            pendingVerifyUrls.remove(platform)
+        }
+    }
+
+    fun getPendingVerifyUrl(platform: String): String? = pendingVerifyUrls[platform]
+
+    fun clearPendingVerifyUrl(platform: String) {
+        pendingVerifyUrls.remove(platform)
+    }
+
+    /**
+     * 基于 CookieManager 检查该平台是否持有基础登录态凭证，防止未登录经 risk_handler 跳 plogin 时误判为风控滑块。
+     */
+    fun hasLoginCookie(platform: String): Boolean {
+        val cm = runCatching { CookieManager.getInstance() }.getOrNull() ?: return true
+        return when (platform) {
+            "jd" -> {
+                val c1 = cm.getCookie("https://hour.jd.com").orEmpty()
+                val c2 = cm.getCookie("https://m.jd.com").orEmpty()
+                val merged = "$c1; $c2"
+                merged.contains("pt_key=") || merged.contains("pt_pin=")
+            }
+            "meituan" -> {
+                val c1 = cm.getCookie("https://h5.waimai.meituan.com").orEmpty()
+                val c2 = cm.getCookie("https://i.waimai.meituan.com").orEmpty()
+                val merged = "$c1; $c2"
+                merged.contains("token=") || merged.contains("userId=") || merged.contains("wm_user_id=")
+            }
+            "eleme" -> {
+                val c1 = cm.getCookie("https://h5.ele.me").orEmpty()
+                val c2 = cm.getCookie("https://m.taobao.com").orEmpty()
+                val merged = "$c1; $c2"
+                merged.contains("cookie2=") || merged.contains("USERID=") || merged.contains("_tb_token_=") || merged.contains("SID=")
+            }
+            else -> true
+        }
+    }
+
+    fun findRecentApi(
+        platform: String,
+        sinceTimestamp: Long,
+        predicate: (CapturedApiEvent) -> Boolean
+    ): CapturedApiEvent? {
+        val dq = recentEvents[platform] ?: return null
+        return dq.descendingIterator().asSequence().firstOrNull { ev ->
+            ev.timestamp >= sinceTimestamp && predicate(ev)
         }
     }
 
@@ -90,7 +146,11 @@ class OffscreenWebViewPool(private val context: Context) {
         fun onApiCaptured(url: String, status: Int, body: String) {
             if (body.length > 10) {
                 Log.d(TAG, "[$platform][$status][${body.length}B] ${url.take(140)}")
-                _capturedEvents.tryEmit(CapturedApiEvent(platform, url, status, body))
+                val ev = CapturedApiEvent(platform, url, status, body)
+                val dq = recentEvents.getOrPut(platform) { java.util.concurrent.ConcurrentLinkedDeque() }
+                dq.addLast(ev)
+                while (dq.size > 24) dq.pollFirst()
+                _capturedEvents.tryEmit(ev)
             }
         }
     }
@@ -159,26 +219,27 @@ class OffscreenWebViewPool(private val context: Context) {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
                         val u = url.orEmpty()
-                        if (isRiskUrl(platform, u)) {
-                            Log.d(TAG, "[$platform] risk page detected, fail-fast pending actions: ${u.take(100)}")
-                            failFastPending(platform, riskHit = true, loginHit = false, blockedUrl = u)
-                        } else if (isLoginUrl(platform, u)) {
+                        if (isLoginUrl(platform, u)) {
                             Log.d(TAG, "[$platform] login page detected, fail-fast pending actions: ${u.take(100)}")
                             failFastPending(platform, riskHit = false, loginHit = true, blockedUrl = u)
+                        } else if (isRiskUrl(platform, u)) {
+                            // 京东未登录时会先 302 经过 risk_handler 再跳 plogin，未持 pt_key/pt_pin 时绝不误判为风控滑块
+                            if (platform == "jd" && !hasLoginCookie("jd")) {
+                                Log.d(TAG, "[jd] risk_handler without login cookie, treating as login redirect: ${u.take(100)}")
+                            } else {
+                                Log.d(TAG, "[$platform] risk page detected, fail-fast pending actions: ${u.take(100)}")
+                                failFastPending(platform, riskHit = true, loginHit = false, blockedUrl = u)
+                            }
                         }
-                        view?.evaluateJavascript(
-                            "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
-                            null
-                        )
+                        val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
+                        view?.evaluateJavascript(envJs, null)
                         view?.evaluateJavascript(bridgeJs, null)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        view?.evaluateJavascript(
-                            "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
-                            null
-                        )
+                        val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
+                        view?.evaluateJavascript(envJs, null)
                         view?.evaluateJavascript(bridgeJs, null)
                         CookieManager.getInstance().flush()
                     }
@@ -319,10 +380,8 @@ class OffscreenWebViewPool(private val context: Context) {
         withContext(Dispatchers.Main) {
             val wv = getOrCreate(platform)
             val escaped = payloadJson.replace("\\", "\\\\").replace("'", "\\'")
-            wv.evaluateJavascript(
-                "window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};",
-                null
-            )
+            val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
+            wv.evaluateJavascript(envJs, null)
             wv.evaluateJavascript(bridgeJs, null)
             wv.evaluateJavascript("window.__waimaiInvoke('$reqId','$platform','$action','$escaped')", null)
         }

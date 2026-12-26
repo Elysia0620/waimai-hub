@@ -1,14 +1,5 @@
 (function () {
-  // 0. 浏览器环境隐身：确保 webdriver 为 false，且内部标记不可枚举，避免被风控脚本扫描
-  try {
-    if (navigator && navigator.webdriver !== false) {
-      Object.defineProperty(navigator, 'webdriver', {
-        get: () => false,
-        configurable: true,
-      });
-    }
-  } catch (e) {}
-
+  // 0. 浏览器环境隐身：确保 webdriver 为 false、Client Hints 对齐 Chrome、包装函数伪装为 [native code]、内部标记不可枚举
   const setHiddenFlag = (name, val) => {
     try {
       Object.defineProperty(window, name, { value: val, enumerable: false, configurable: true, writable: true });
@@ -16,6 +7,72 @@
       window[name] = val;
     }
   };
+
+  const nativeMap = window.__WM_NATIVE_MAP__ || new WeakMap();
+  setHiddenFlag('__WM_NATIVE_MAP__', nativeMap);
+  if (!window.__WM_TOSTR_HOOKED__) {
+    setHiddenFlag('__WM_TOSTR_HOOKED__', true);
+    try {
+      const origFnToString = Function.prototype.toString;
+      const wrappedToString = function () {
+        if (nativeMap.has(this)) return nativeMap.get(this);
+        return origFnToString.apply(this, arguments);
+      };
+      nativeMap.set(wrappedToString, 'function toString() { [native code] }');
+      Object.defineProperty(Function.prototype, 'toString', {
+        value: wrappedToString,
+        writable: true,
+        configurable: true
+      });
+    } catch (e) {}
+  }
+  const maskNative = (fn, name) => {
+    try { nativeMap.set(fn, `function ${name}() { [native code] }`); } catch (e) {}
+    return fn;
+  };
+
+  try {
+    if (navigator && navigator.webdriver !== false) {
+      Object.defineProperty(navigator, 'webdriver', {
+        get: maskNative(function webdriver() { return false; }, 'get webdriver'),
+        configurable: true,
+      });
+    }
+  } catch (e) {}
+
+  // 对齐 navigator.userAgentData.brands，消除 Stealth UA（已去 ; wv）与 Client Hints("Android WebView") 冲突
+  try {
+    const uad = navigator && navigator.userAgentData;
+    if (uad && Array.isArray(uad.brands) && uad.brands.some((b) => /WebView/i.test(String(b && b.brand || '')))) {
+      const cleanBrands = uad.brands.map((b) =>
+        /WebView/i.test(String(b && b.brand || '')) ? { brand: 'Google Chrome', version: b.version } : b
+      );
+      const origGetHighEntropy = typeof uad.getHighEntropyValues === 'function'
+        ? uad.getHighEntropyValues.bind(uad) : null;
+      const fakeUad = {
+        brands: cleanBrands,
+        mobile: uad.mobile !== false,
+        platform: uad.platform || 'Android',
+        toJSON: maskNative(function toJSON() {
+          return { brands: cleanBrands, mobile: uad.mobile !== false, platform: uad.platform || 'Android' };
+        }, 'toJSON'),
+        getHighEntropyValues: maskNative(async function getHighEntropyValues(hints) {
+          const res = origGetHighEntropy ? await origGetHighEntropy(hints) : {};
+          const copy = Object.assign({}, res, { brands: cleanBrands });
+          if (Array.isArray(copy.fullVersionList)) {
+            copy.fullVersionList = copy.fullVersionList.map((b) =>
+              /WebView/i.test(String(b && b.brand || '')) ? { brand: 'Google Chrome', version: b.version } : b
+            );
+          }
+          return copy;
+        }, 'getHighEntropyValues')
+      };
+      Object.defineProperty(navigator, 'userAgentData', {
+        get: maskNative(function userAgentData() { return fakeUad; }, 'get userAgentData'),
+        configurable: true
+      });
+    }
+  } catch (e) {}
 
   // 1. Geolocation override so H5 pages get reliable coordinates immediately
   if (!window.__WAIMAI_GEO_HOOKED__ && navigator.geolocation) {
@@ -36,7 +93,7 @@
       };
     };
     const origGet = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
-    navigator.geolocation.getCurrentPosition = function (success, error, opts) {
+    navigator.geolocation.getCurrentPosition = maskNative(function getCurrentPosition(success, error, opts) {
       try {
         if (window.__WAIMAI_GEO__ && window.__WAIMAI_GEO__.lat) {
           setTimeout(() => success && success(makePos()), 30);
@@ -44,11 +101,11 @@
         }
       } catch (e) {}
       return origGet(success, error, opts);
-    };
-    navigator.geolocation.watchPosition = function (success) {
+    }, 'getCurrentPosition');
+    navigator.geolocation.watchPosition = maskNative(function watchPosition(success) {
       setTimeout(() => success && success(makePos()), 30);
       return 1;
-    };
+    }, 'watchPosition');
   }
 
   // 2. Non-intrusive fetch & XHR network response sniffer
@@ -108,7 +165,7 @@
 
     if (window.fetch) {
       const origFetch = window.fetch;
-      window.fetch = function (input, init) {
+      window.fetch = maskNative(function fetch(input, init) {
         const rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
         const url = enrichApiUrl(rawUrl, init && init.body);
         return origFetch.apply(this, arguments).then((res) => {
@@ -117,18 +174,18 @@
           }
           return res;
         });
-      };
+      }, 'fetch');
     }
 
     const XHR = window.XMLHttpRequest;
     if (XHR && XHR.prototype) {
       const origOpen = XHR.prototype.open;
       const origSend = XHR.prototype.send;
-      XHR.prototype.open = function (method, url) {
+      XHR.prototype.open = maskNative(function open(method, url) {
         this.__wm_url__ = url;
         return origOpen.apply(this, arguments);
-      };
-      XHR.prototype.send = function (body) {
+      }, 'open');
+      XHR.prototype.send = maskNative(function send(body) {
         const capturedUrl = enrichApiUrl(this.__wm_url__, body);
         this.addEventListener('load', function () {
           try {
@@ -138,12 +195,12 @@
           } catch (e) {}
         });
         return origSend.apply(this, arguments);
-      };
+      }, 'send');
     }
   }
 
   // 3. Eleme minisearch input helper (supports Shadow DOM & standard INPUT)
-  window.__waimaiSearchEleme = function (keyword) {
+  setHiddenFlag('__waimaiSearchEleme', function (keyword) {
     try {
       let inp = null;
       const walk = (root) => {
@@ -183,10 +240,10 @@
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
-  };
+  });
 
   // 4. Eleme minisearch/result structured DOM extractor (reliable fallback alongside MTOP)
-  window.__waimaiExtractElemeSearch = function (keyword) {
+  setHiddenFlag('__waimaiExtractElemeSearch', function (keyword) {
     try {
       const fullText = (document.body && document.body.innerText || '').replace(/\u00a0/g, ' ');
       const cards = [];
@@ -311,10 +368,10 @@
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
-  };
+  });
 
   // 4b. Meituan searchresults DOM fallback extractor (works even if H5guard bypasses XHR hook)
-  window.__waimaiExtractMeituanSearch = function (keyword) {
+  setHiddenFlag('__waimaiExtractMeituanSearch', function (keyword) {
     try {
       const cards = [];
       const seenNames = new Set();
@@ -417,10 +474,10 @@
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
-  };
+  });
 
   // 5. JD DOM address, login, risk & status check
-  window.__waimaiInspectJdPage = function () {
+  setHiddenFlag('__waimaiInspectJdPage', function () {
     try {
       const href = String(location.href || '');
       const txt = (document.body && document.body.innerText || '').replace(/\s+/g, ' ').trim();
@@ -459,7 +516,7 @@
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e) });
     }
-  };
+  });
 
   if (window.__WAIMAI_BRIDGE_READY__) return;
   setHiddenFlag('__WAIMAI_BRIDGE_READY__', true);
@@ -539,7 +596,7 @@
     };
   }
 
-  window.__waimaiFetchMeituanFullMenu = async function (poiIdStr, wmPoiId, lat, lng) {
+  setHiddenFlag('__waimaiFetchMeituanFullMenu', async function (poiIdStr, wmPoiId, lat, lng) {
     const t0 = Date.now();
     const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     // 等待 H5guard 签名脚本就绪（最多 2.5 秒），避免刚切页就发请求拿到 code=1
@@ -587,12 +644,19 @@
       }), 10000);
     }
 
-    const shellRisk = shell.status === 403 || (shell.sample && /verify\.meituan|yoda/i.test(shell.sample)) ||
+    const extractVerifyUrl = (obj, sample) => {
+      const text = (sample || '') + ' ' + (obj ? JSON.stringify(obj) : '');
+      const m = text.match(/https?:\/\/verify\.meituan\.com[^\s"'\\]+/i);
+      return m ? m[0] : '';
+    };
+    const shellVerifyUrl = extractVerifyUrl(shell.json, shell.sample);
+    const shellRisk = shell.status === 403 || !!shellVerifyUrl || (shell.sample && /verify\.meituan|yoda/i.test(shell.sample)) ||
       (shell.json && (shell.json.code === 406 || String(shell.json.msg || '').includes('验证')));
     if (!shell.json || shell.json.code !== 0 || !shell.json.data) {
       return {
         error: 'v2/poi/food 返回 code=' + (shell.json ? shell.json.code + ' ' + (shell.json.msg || '') : 'HTTP_' + shell.status) + ' ' + (shell.err || ''),
         riskHit: !!shellRisk,
+        verifyUrl: shellVerifyUrl,
         tagResults: [],
         poiInfo: null
       };
@@ -613,6 +677,8 @@
 
     const tagResults = [];
     let riskHit = false;
+    let verifyUrl = '';
+    const skipPagingRe = /加料|小料|配料|周边|兑换券|代金券|须知|套餐券|纸袋|餐具/;
     // 先把首屏已自带的全部 spus 收集起来，确保即使中途触发风控也能保留已抓商品
     const needFetchQueue = [];
     for (const t of tags) {
@@ -625,20 +691,20 @@
       });
       const entry = { tag: String(tagId), tagName, code: 0, spus: allSpus, seenIds, hasNext: t.has_next_page !== false };
       tagResults.push(entry);
-      // 仅对首屏未带齐且非纯须知/周边的分类补拉 menuproducts
-      if (entry.hasNext || allSpus.length === 0) {
+      // 仅对首屏未带齐且非加料/周边/券类的主商品分类补拉 menuproducts，减少高频 POST 触发 yoda 滑块
+      if ((entry.hasNext || allSpus.length === 0) && !skipPagingRe.test(tagName)) {
         needFetchQueue.push(entry);
       }
     }
 
-    // 温和串行补拉缺失分类（单路请求 + 260~420ms 随机抖动），极大降低美团 yoda 滑块触发率；遇到 403/风控立即止损保留已有商品
+    // 温和串行补拉缺失分类（单路请求 + 420~700ms 随机抖动），最多 12 次翻页，遇到 403/风控立即止损保留已有商品
     let fetchedCalls = 0;
     for (const entry of needFetchQueue) {
-      if (riskHit || fetchedCalls >= 16) break;
+      if (riskHit || fetchedCalls >= 12) break;
       let page = 0;
-      while (page < 3 && fetchedCalls < 16) {
+      while (page < 3 && fetchedCalls < 12) {
         if (fetchedCalls > 0) {
-          await sleepMs(260 + Math.floor(Math.random() * 160));
+          await sleepMs(420 + Math.floor(Math.random() * 280));
         }
         fetchedCalls++;
         const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
@@ -648,8 +714,10 @@
           tag_type: 1,
           support_new_page_v3: true
         }), 10000);
-        if (r.status === 403 || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
+        const rVerify = extractVerifyUrl(r.json, r.sample);
+        if (r.status === 403 || !!rVerify || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
           riskHit = true;
+          if (rVerify) verifyUrl = rVerify;
           entry.code = r.json ? r.json.code : 403;
           break;
         }
@@ -670,6 +738,7 @@
     return {
       error: null,
       riskHit,
+      verifyUrl,
       shopName: (poiInfo && poiInfo.name) || '',
       poiInfo,
       tagResults: tagResults.map(e => ({
@@ -680,9 +749,9 @@
       })),
       elapsedMs: Date.now() - t0
     };
-  };
+  });
 
-  window.__waimaiInvoke = async function (reqId, platform, action, payloadJson) {
+  setHiddenFlag('__waimaiInvoke', async function (reqId, platform, action, payloadJson) {
     try {
       const payload = JSON.parse(payloadJson || '{}');
       if (platform === 'meituan' && action === 'fetchMeituanFullMenu') {
@@ -699,5 +768,5 @@
     } catch (e) {
       emit(reqId, false, null, String(e && e.message ? e.message : e));
     }
-  };
+  });
 })();
