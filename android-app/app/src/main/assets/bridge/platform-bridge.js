@@ -722,36 +722,41 @@
     const incompleteTags = [];
     let riskHit = false;
     let verifyUrl = '';
-    const skipPagingRe = /加料|小料|配料|周边|兑换券|代金券|须知|套餐券|纸袋|餐具/;
+    const skipPagingRe = /加料|小料|配料|周边|兑换券|代金券|须知|套餐券|纸袋|餐具|包装/;
     const needFetchQueue = [];
+    let initialSpuCount = 0;
     for (const t of tags) {
       const tagName = t.name || '分类';
       const tagId = String(t.tag);
+      const tagType = (t.type != null && !isNaN(Number(t.type))) ? Number(t.type) : 1;
       const allSpus = [];
       const seenIds = new Set();
       (Array.isArray(t.spus) ? t.spus : []).forEach(s => {
         if (s && s.id != null && !seenIds.has(s.id)) { seenIds.add(s.id); allSpus.push(s); }
       });
+      initialSpuCount += allSpus.length;
       const hasMore = t.has_next_page !== false || allSpus.length === 0;
-      const entry = { tag: tagId, tagName, code: 0, spus: allSpus, seenIds, hasNext: hasMore };
+      const entry = { tag: tagId, tagType, tagName, code: 0, spus: allSpus, seenIds, hasNext: hasMore };
       tagResults.push(entry);
       if (hasMore && !skipPagingRe.test(tagName)) {
-        incompleteTags.push({ tag: tagId, tagName });
+        incompleteTags.push({ tag: tagId + '|' + tagType, tagName });
         if (!isLazy) needFetchQueue.push(entry);
       }
     }
 
-    // 非懒加载模式下也严格限速（最多 4 次翻页，每页间隔 700~1100ms），默认懒加载完全跳过此处（0 次脚本翻页 POST）
+    // 温柔限速补全主分类（若首屏已有 >= 45 道主菜则最多补 2 类；若首屏少则温柔补最多 6 个主分类，每次间隔 550~850ms，遇风控立刻停手）
+    const maxAutoTags = initialSpuCount >= 45 ? 2 : 6;
     let fetchedCalls = 0;
+    const fetchedTagIds = new Set();
     for (const entry of needFetchQueue) {
-      if (riskHit || fetchedCalls >= 4) break;
-      await sleepMs(700 + Math.floor(Math.random() * 400));
+      if (riskHit || fetchedCalls >= maxAutoTags) break;
+      await sleepMs(550 + Math.floor(Math.random() * 300));
       fetchedCalls++;
-      const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+      let r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
         spu_tag_id: entry.tag,
         page_index: 0,
         sort_type: 1,
-        tag_type: 1,
+        tag_type: entry.tagType,
         support_new_page_v3: true
       }), 10000);
       const rVerify = wmExtractVerifyUrl(r.json, r.sample);
@@ -761,17 +766,32 @@
         entry.code = r.json ? r.json.code : 403;
         break;
       }
-      const d = r.json && r.json.data;
+      let d = r.json && r.json.data;
+      if ((!d || !Array.isArray(d.product_spu_list) || d.product_spu_list.length === 0) && entry.tagType !== 0) {
+        await sleepMs(260);
+        r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+          spu_tag_id: entry.tag,
+          page_index: 0,
+          sort_type: 1,
+          tag_type: 0,
+          support_new_page_v3: true
+        }), 10000);
+        d = r.json && r.json.data;
+      }
       entry.code = r.json ? r.json.code : -1;
-      if (d && Array.isArray(d.product_spu_list)) {
+      if (d && Array.isArray(d.product_spu_list) && d.product_spu_list.length > 0) {
         d.product_spu_list.forEach(s => {
           if (s && s.id != null && !entry.seenIds.has(s.id)) {
             entry.seenIds.add(s.id);
             entry.spus.push(s);
           }
         });
+        if (d.has_next_page === false) {
+          fetchedTagIds.add(entry.tag + '|' + entry.tagType);
+        }
       }
     }
+    const remainingIncomplete = incompleteTags.filter(it => !fetchedTagIds.has(it.tag));
 
     return {
       error: null,
@@ -780,7 +800,7 @@
       lazyMode: isLazy,
       shopName: (poiInfo && poiInfo.name) || '',
       poiInfo,
-      incompleteTags,
+      incompleteTags: remainingIncomplete,
       tagResults: tagResults.map(e => ({
         tag: e.tag,
         tagName: e.tagName,
@@ -791,32 +811,101 @@
     };
   });
 
-  // 按需温柔补拉美团单个分类（用户点左侧某个分类时才发 1 次请求，完全模拟真人点按节奏）
-  setHiddenFlag('__waimaiFetchMeituanSingleCategory', async function (poiIdStr, wmPoiId, tagId, tagName, lat, lng) {
+  // 按需温柔补拉美团单个分类（自动解析真实 tagType，等待 H5guard 就绪，支持双 tag_type 兜底与翻页）
+  setHiddenFlag('__waimaiFetchMeituanSingleCategory', async function (poiIdStr, wmPoiId, rawTagId, tagName, lat, lng) {
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (let w = 0; w < 10 && !window.H5guard; w++) {
+      await sleepMs(250);
+    }
+    const parts = String(rawTagId || '').split('|');
+    const realTagId = parts[0] || '';
+    const realTagType = (parts.length > 1 && !isNaN(Number(parts[1]))) ? Number(parts[1]) : 1;
     const baseParams = wmBuildBaseParams(poiIdStr, wmPoiId, lat, lng);
-    const r = await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
-      spu_tag_id: String(tagId || ''),
-      page_index: 0,
-      sort_type: 1,
-      tag_type: 1,
-      support_new_page_v3: true
-    }), 10000);
+
+    async function fetchOne(tType, pageIdx) {
+      return await wmPostForm('/openh5/v2/poi/menuproducts', Object.assign({}, baseParams, {
+        spu_tag_id: realTagId,
+        page_index: pageIdx,
+        sort_type: 1,
+        tag_type: tType,
+        support_new_page_v3: true
+      }), 10000);
+    }
+
+    let r = await fetchOne(realTagType, 0);
     const rVerify = wmExtractVerifyUrl(r.json, r.sample);
     if (r.status === 403 || !!rVerify || (r.sample && /verify\.meituan|yoda/i.test(r.sample)) || (r.json && r.json.code === 406)) {
       return { error: '美团单分类拉取触发安全验证', riskHit: true, verifyUrl: rVerify, tagResults: [] };
     }
-    const list = (r.json && r.json.data && Array.isArray(r.json.data.product_spu_list)) ? r.json.data.product_spu_list : [];
+    let list = (r.json && r.json.data && Array.isArray(r.json.data.product_spu_list)) ? r.json.data.product_spu_list.slice() : [];
+    let usedType = realTagType;
+    if (list.length === 0) {
+      for (const altType of [0, 2, 1]) {
+        if (altType === realTagType) continue;
+        await sleepMs(250);
+        const r2 = await fetchOne(altType, 0);
+        const l2 = (r2.json && r2.json.data && Array.isArray(r2.json.data.product_spu_list)) ? r2.json.data.product_spu_list : [];
+        if (l2.length > 0) {
+          r = r2;
+          list = l2.slice();
+          usedType = altType;
+          break;
+        }
+      }
+    }
+    if (list.length > 0 && r.json && r.json.data && r.json.data.has_next_page === true) {
+      await sleepMs(380);
+      const rNext = await fetchOne(usedType, 1);
+      const lNext = (rNext.json && rNext.json.data && Array.isArray(rNext.json.data.product_spu_list)) ? rNext.json.data.product_spu_list : [];
+      const seen = new Set(list.map(x => x && x.id));
+      lNext.forEach(x => { if (x && !seen.has(x.id)) { seen.add(x.id); list.push(x); } });
+    }
     return {
       error: null,
       riskHit: false,
       verifyUrl: '',
       tagResults: [{
-        tag: String(tagId || ''),
+        tag: realTagId,
         tagName: String(tagName || '分类'),
         code: r.json ? r.json.code : 0,
         spus: list.map(wmCompactSpu)
       }]
     };
+  });
+
+  // 7. 京东秒送门店页自动点选左侧分类（由页面自身触发合法签名 shop_bpaas_prodlist，零伪造请求）
+  setHiddenFlag('__waimaiAdvanceJdCategories', function (stepIdx) {
+    try {
+      const idx = Number(stepIdx) || 1;
+      const all = Array.from(document.querySelectorAll('div, li, span'));
+      const leftTabs = all.filter(el => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 36 || rect.width > 130 || rect.height < 26 || rect.height > 76) return false;
+        if (rect.left > 40 || rect.top < 120 || rect.top > window.innerHeight - 60) return false;
+        const txt = (el.innerText || '').trim();
+        if (!txt || txt.length > 14 || txt.includes('\n') && txt.split('\n').length > 2) return false;
+        if (/^(全部分类|搜店内|门店|评价|商家|去结算|购物车)$/.test(txt)) return false;
+        return el.children.length <= 3;
+      });
+      const uniqueTabs = [];
+      const seenTop = [];
+      for (const el of leftTabs) {
+        const top = Math.round(el.getBoundingClientRect().top);
+        if (seenTop.every(t => Math.abs(t - top) > 18)) {
+          seenTop.push(top);
+          uniqueTabs.push(el);
+        }
+      }
+      uniqueTabs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      if (idx < uniqueTabs.length) {
+        uniqueTabs[idx].click();
+        return JSON.stringify({ ok: true, clicked: (uniqueTabs[idx].innerText || '').trim().slice(0, 14), total: uniqueTabs.length });
+      }
+      window.scrollBy(0, 520);
+      return JSON.stringify({ ok: false, total: uniqueTabs.length });
+    } catch (e) {
+      return JSON.stringify({ ok: false, err: String(e) });
+    }
   });
 
   setHiddenFlag('__waimaiInvoke', async function (reqId, platform, action, payloadJson) {

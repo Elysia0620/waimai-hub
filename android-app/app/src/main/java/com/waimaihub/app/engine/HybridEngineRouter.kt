@@ -1105,8 +1105,8 @@ class LocalWebViewEngine(
                                 delay(250L)
                             }
                             val wmPoiNum = cached.venderId?.takeIf { it.isNotBlank() && it.all(Char::isDigit) } ?: "-100"
-                            // 模式 A 核心降风控：默认 lazyMode=true，进店 0 次额外 menuproducts POST，优先复用页面首屏 poi/food
-                            val payload = """{"poiIdStr":"${jsEscape(sid)}","wmPoiId":"${jsEscape(wmPoiNum)}","lat":${location.lat},"lng":${location.lng},"lazyMode":true}"""
+                            // 智能温柔补全：首屏少于 45 道时自动慢速补拉最多 6 个主分类（550~850ms 间隔，真实 tag_type，遇风控立刻停手）
+                            val payload = """{"poiIdStr":"${jsEscape(sid)}","wmPoiId":"${jsEscape(wmPoiNum)}","lat":${location.lat},"lng":${location.lng},"lazyMode":false}"""
 
                             var full: PlatformParsers.FullMenuParseResult? = null
                             var failReason = ""
@@ -1428,18 +1428,32 @@ class LocalWebViewEngine(
                                     pool.navigate("jd", storeUrl)
                                 }
                                 val processed = Collections.newSetFromMap(IdentityHashMap<CapturedApiEvent, Boolean>())
-                                val deadline = System.currentTimeMillis() + 7000L
+                                val deadline = System.currentTimeMillis() + 10500L
+                                var jdCatStep = 1
 
-                                // 批次收集：拿到商品后再静默 1.6 秒无新批次即提前收工；首包最多等 4 秒
-                                while (System.currentTimeMillis() < deadline) {
+                                // 批次收集 + 温柔点选京东秒送门店左侧后续分类（最多 5 个分类），拿到完整门店菜单（不再止步首屏 14 道）
+                                while (System.currentTimeMillis() < deadline && !blocked601) {
                                     val rem = deadline - System.currentTimeMillis()
-                                    val waitMs = if (fullJdMap.isEmpty()) minOf(rem, 4000L) else minOf(rem, 1600L)
+                                    val waitMs = if (fullJdMap.isEmpty()) minOf(rem, 4200L) else minOf(rem, 1200L)
                                     if (waitMs <= 0L) break
                                     val ev = pool.awaitNextApiEvent("jd", since, waitMs) { e ->
                                         e !in processed &&
                                             (e.url.contains("shop_bpaas_prodlist", ignoreCase = true) ||
                                                 e.url.contains("shop_bpaas_popup_storeCoupon", ignoreCase = true))
-                                    } ?: break
+                                    }
+                                    if (ev == null) {
+                                        if (fullJdMap.isNotEmpty() && fullJdMap.size < 65 && jdCatStep <= 5) {
+                                            val advRes = runCatching {
+                                                pool.evalJs("jd", "window.__waimaiAdvanceJdCategories($jdCatStep)")
+                                            }.getOrDefault("")
+                                            jdCatStep++
+                                            if (advRes.contains("\"ok\":true")) {
+                                                delay(250L)
+                                                continue
+                                            }
+                                        }
+                                        break
+                                    }
                                     processed.add(ev)
 
                                     if (ev.url.contains("shop_bpaas_prodlist", ignoreCase = true)) {

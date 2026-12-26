@@ -460,6 +460,10 @@ fun ShopMenuScreen(
                                     .clickable {
                                         selectedCategory = catName
                                         scope.launch { dishListState.animateScrollToItem(0) }
+                                        val lazyId = incompleteMeituanTags[catName]
+                                        if (lazyId != null && cnt == 0 && loadingCategoryName == null) {
+                                            onLoadMeituanCategory(lazyId, catName)
+                                        }
                                     }
                                     .padding(vertical = 12.dp, horizontal = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
