@@ -282,7 +282,7 @@ class OffscreenWebViewPool(private val context: Context) {
                         val ev = CapturedApiEvent(platform, url, status, body)
                         val dq = recentEvents.getOrPut(platform) { java.util.concurrent.ConcurrentLinkedDeque() }
                         dq.addLast(ev)
-                        while (dq.size > 24) dq.pollFirst()
+                        while (dq.size > 64) dq.pollFirst()
                         _capturedEvents.tryEmit(ev)
                     }
                 }
@@ -500,6 +500,12 @@ class OffscreenWebViewPool(private val context: Context) {
         timeoutMs: Long = 9000L,
         predicate: (CapturedApiEvent) -> Boolean
     ): CapturedApiEvent? {
+        // 先检查 recentEvents 环形缓存，彻底消除两次 await 之间或解析/evalJs 期间到达的报文被 SharedFlow(replay=0) 丢弃的竞态！
+        val buffered = recentEvents[platform]?.firstOrNull { ev ->
+            ev.timestamp >= sinceTimestamp && predicate(ev)
+        }
+        if (buffered != null) return buffered
+
         return withTimeoutOrNull(timeoutMs) {
             capturedEvents
                 .filter { ev ->

@@ -873,49 +873,61 @@
     };
   });
 
-  // 7. 京东秒送门店页自动点选左侧分类 + 滚动内部列表容器（由京东页面原生触发 shop_bpaas_prodlist_batch）
+  // 7. 京东秒送门店页自动点选左侧分类 + 滚动内部列表容器（不依赖左侧必须是 overflow-y 滚动容器，兼容 Taro/React 虚拟列表）
   setHiddenFlag('__waimaiAdvanceJdCategories', function (stepIdx) {
     try {
       const idx = Number(stepIdx) || 1;
       let clicked = '';
-      // 先滚动内部商品滚动容器（hour.jd.com 商品流在内部 overflow-y div 中，而非 window）
+      const vw = window.innerWidth || 390;
+      const vh = window.innerHeight || 844;
+
+      // 1) 滚动右侧内部商品滚动容器（hour.jd.com 商品流在内部 overflow-y div 中）
       const scrollers = Array.from(document.querySelectorAll('div, main, section')).filter(el => {
         const st = getComputedStyle(el);
         return (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 80;
       });
       scrollers.forEach(s => {
         const rect = s.getBoundingClientRect();
-        if (rect.left >= window.innerWidth * 0.2 || rect.width >= window.innerWidth * 0.55) {
-          s.scrollTop = Math.min(s.scrollHeight, s.scrollTop + Math.max(420, Math.round(s.clientHeight * 0.85)));
+        if (rect.left >= vw * 0.18 || rect.width >= vw * 0.55) {
+          s.scrollTop = Math.min(s.scrollHeight, s.scrollTop + Math.max(480, Math.round(s.clientHeight * 0.9)));
           s.dispatchEvent(new Event('scroll', { bubbles: true }));
         }
       });
 
-      // 同时点选左侧分类栏的第 idx 个真实分类项
-      const leftRail = scrollers.find(s => {
-        const r = s.getBoundingClientRect();
-        return r.left <= 30 && r.width >= 50 && r.width <= window.innerWidth * 0.38 && r.height >= 180;
+      // 2) 直接按几何位置扫描左侧分类栏（x<=50, 宽 44~145px, 高 22~82px），不要求父容器是 overflow-y
+      const allEls = Array.from(document.querySelectorAll('div, li, span, p'));
+      const candidates = allEls.filter(el => {
+        const r = el.getBoundingClientRect();
+        if (r.left < -2 || r.left > 52 || r.width < 42 || r.width > vw * 0.36) return false;
+        if (r.height < 22 || r.height > 84 || r.top < 110 || r.bottom > vh - 50) return false;
+        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+        if (t.length < 2 || t.length > 16) return false;
+        if (/^(全部分类|搜店内|搜索|门店|评价|商家|去结算|购物车|起送|配送|月售|热销榜)$/.test(t)) return false;
+        return el.children.length <= 4;
       });
-      if (leftRail) {
-        const items = Array.from(leftRail.querySelectorAll('div, li')).filter(el => {
-          const r = el.getBoundingClientRect();
-          const t = (el.innerText || '').trim();
-          return r.width >= 40 && r.height >= 24 && r.height <= 88 && t.length >= 2 && t.length <= 16 && el.children.length <= 4;
-        });
-        const unique = [];
-        const tops = [];
-        for (const el of items) {
-          const tp = Math.round(el.getBoundingClientRect().top);
-          if (tops.every(x => Math.abs(x - tp) > 16)) { tops.push(tp); unique.push(el); }
-        }
-        unique.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-        if (idx < unique.length) {
-          unique[idx].click();
-          clicked = (unique[idx].innerText || '').trim().slice(0, 14);
+      const unique = [];
+      const tops = [];
+      for (const el of candidates) {
+        const tp = Math.round(el.getBoundingClientRect().top);
+        if (tops.every(x => Math.abs(x - tp) > 20)) {
+          tops.push(tp);
+          unique.push(el);
         }
       }
-      window.scrollBy(0, 480);
-      return JSON.stringify({ ok: true, clicked, scrollers: scrollers.length });
+      unique.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      if (idx < unique.length) {
+        const target = unique[idx];
+        const r = target.getBoundingClientRect();
+        const cx = Math.round(r.left + r.width / 2);
+        const cy = Math.round(r.top + r.height / 2);
+        try { target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy })); } catch (e) {}
+        try { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: cx, clientY: cy })); } catch (e) {}
+        try { target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, clientX: cx, clientY: cy })); } catch (e) {}
+        try { target.click(); } catch (e) {}
+        clicked = (target.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 14);
+      }
+      window.scrollBy(0, 520);
+      return JSON.stringify({ ok: true, clicked, totalTabs: unique.length, scrollers: scrollers.length });
     } catch (e) {
       return JSON.stringify({ ok: false, err: String(e) });
     }

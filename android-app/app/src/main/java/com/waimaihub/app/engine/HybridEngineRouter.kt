@@ -1428,13 +1428,14 @@ class LocalWebViewEngine(
                                     pool.navigate("jd", storeUrl)
                                 }
                                 val processed = Collections.newSetFromMap(IdentityHashMap<CapturedApiEvent, Boolean>())
-                                val deadline = System.currentTimeMillis() + 10500L
+                                val deadline = System.currentTimeMillis() + 13500L
                                 var jdCatStep = 1
+                                var emptyAdvanceStreak = 0
 
-                                // 批次收集 + 温柔点选京东秒送门店左侧后续分类（最多 5 个分类），拿到完整门店菜单（不再止步首屏 14 道）
+                                // 批次收集 + 温柔点选京东秒送门店左侧后续分类（最多 8 步），配合 recentEvents 防丢包缓存，拿到完整门店菜单
                                 while (System.currentTimeMillis() < deadline && !blocked601) {
                                     val rem = deadline - System.currentTimeMillis()
-                                    val waitMs = if (fullJdMap.isEmpty()) minOf(rem, 4200L) else minOf(rem, 1200L)
+                                    val waitMs = if (fullJdMap.isEmpty()) minOf(rem, 4200L) else minOf(rem, 1100L)
                                     if (waitMs <= 0L) break
                                     val ev = pool.awaitNextApiEvent("jd", since, waitMs) { e ->
                                         e !in processed &&
@@ -1443,26 +1444,30 @@ class LocalWebViewEngine(
                                                 e.url.contains("shop_bpaas_popup_storeCoupon", ignoreCase = true))
                                     }
                                     if (ev == null) {
-                                        if (fullJdMap.size < 65 && jdCatStep <= 6) {
-                                            runCatching {
+                                        if (fullJdMap.size < 85 && jdCatStep <= 8 && emptyAdvanceStreak < 3) {
+                                            val advRes = runCatching {
                                                 pool.evalJs("jd", "window.__waimaiAdvanceJdCategories($jdCatStep)")
-                                            }
+                                            }.getOrDefault("")
+                                            Log.d(tag, "JD advance step=$jdCatStep dishes=${fullJdMap.size} res=${advRes.take(120)}")
                                             jdCatStep++
-                                            delay(280L)
+                                            emptyAdvanceStreak++
                                             continue
                                         }
                                         break
                                     }
                                     processed.add(ev)
+                                    emptyAdvanceStreak = 0
 
                                     if (ev.url.contains("shop_bpaas_prodlist", ignoreCase = true) ||
                                         ev.url.contains("getShopMainFloor", ignoreCase = true)
                                     ) {
                                         if (jdCode601Regex.containsMatchIn(ev.body)) blocked601 = true
+                                        val beforeSize = fullJdMap.size
                                         val parsed = runCatching {
                                             withContext(Dispatchers.Default) { PlatformParsers.parseJdStoreProdList(ev.body) }
                                         }.getOrDefault(emptyList())
                                         parsed.forEach { d -> fullJdMap[d.skuId] = d }
+                                        Log.d(tag, "JD parsed ${ev.url.substringAfter("functionId=").take(28)} -> +${fullJdMap.size - beforeSize} (total=${fullJdMap.size}, rawLen=${ev.body.length})")
                                     } else {
                                         val extraCoupons = withContext(Dispatchers.Default) {
                                             PlatformParsers.parseJdStoreCoupons(ev.body)
