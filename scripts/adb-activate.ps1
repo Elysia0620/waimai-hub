@@ -28,10 +28,10 @@ Write-Host "[3/3] Enabling WaimaiCompanionService (preserving existing accessibi
 $cur = (Invoke-Adb @("shell", "settings get secure enabled_accessibility_services") | Out-String).Trim()
 if ([string]::IsNullOrWhiteSpace($cur) -or $cur -eq "null") {
     $next = $comp
-} elseif ((":$cur:") -like "*:$comp:*") {
+} elseif ((":${cur}:") -like "*:${comp}:*") {
     $next = $cur
 } else {
-    $next = "${cur}:$comp"
+    $next = "${cur}:${comp}"
 }
 Invoke-Adb @("shell", "settings put secure enabled_accessibility_services '$next'")
 Invoke-Adb @("shell", "settings put secure accessibility_enabled 1")
