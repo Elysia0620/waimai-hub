@@ -196,8 +196,9 @@ object VirtualDisplayCollector {
                 if (reader.ready()) {
                     val line = reader.readLine() ?: break
                     Log.d(TAG, "HeadlessDaemon: $line")
-                    VD_ID_RE.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
-                        foundId = it
+                    val parsedId = VD_ID_RE.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    if (parsedId != null) {
+                        foundId = parsedId
                         break
                     }
                     if (line.startsWith("VD_ERR=")) break
