@@ -298,6 +298,12 @@ class XposedBridgeProvider : ContentProvider() {
                                 isFullMenuSample = true
                             )
                             Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
+                        } else {
+                            runCatching {
+                                context?.applicationContext?.let { ctx ->
+                                    java.io.File(ctx.cacheDir, "jd_prodlist_last_unparsed.json").writeText(rawJson.take(2_000_000), Charsets.UTF_8)
+                                }
+                            }
                         }
                     }
                 } else if (kind == "search") {
