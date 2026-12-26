@@ -66,7 +66,7 @@ class WaimaiCompanionService : AccessibilityService() {
         private val MIN_ORDER_RE = Regex("""起送\s*[¥￥]?\s*(\d+(?:\.\d+)?)|[¥￥]?\s*(\d+(?:\.\d+)?)\s*起送""")
         private val DELIVERY_RE = Regex("""(?:配送费?|运费)\s*(?:约)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
         private val SALES_OR_NOISE_RE = Regex(
-            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|点菜|点餐|商品|全部商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|超级会员|神券|红包|外卖|美团|美团外卖|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝|首页|订单|我的).*"""
+            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|点菜|点餐|商品|全部商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|超级会员|神券|红包|外卖|美团|美团外卖|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝|首页|订单|我的|补查|加载|调分店|全网比价|同款可比|按需加载).*"""
         )
 
         fun componentName(context: Context): String {
@@ -234,6 +234,12 @@ class WaimaiCompanionService : AccessibilityService() {
         }
 
         val fallback = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        val fallbackPkg = fallback.packageName?.toString().orEmpty()
+        // 严禁误抓 WaimaiHub 自身或其他非目标 App 的窗口！
+        if (fallbackPkg != pkg || fallbackPkg == applicationContext.packageName) {
+            runCatching { fallback.recycle() }
+            return null
+        }
         return Triple(fallback, defaultW, defaultH)
     }
 
@@ -291,8 +297,15 @@ class WaimaiCompanionService : AccessibilityService() {
         screenWidth: Int,
         screenHeight: Int
     ) {
-        // 仅在看起来像外卖店铺/商品页时才入库（防止把美团主 App 的酒店/电影/团购，或淘宝首页/京东数码页误当外卖）
+        // 仅在看起来像外卖店铺/商品页时才入库（防止把 WaimaiHub 自身、美团酒店/电影/团购、淘宝/京东普通网购页误当外卖）
         val allJoined = nodes.joinToString(" ") { it.text }
+        if (allJoined.contains("自动算满减、配送费与神券") ||
+            allJoined.contains("全网比价") ||
+            allJoined.contains("请先选菜加入比价单") ||
+            allJoined.contains("同款可比")
+        ) {
+            return
+        }
         val hasCoreTakeoutCue = allJoined.contains("起送") || allJoined.contains("配送") ||
             allJoined.contains("月售") || allJoined.contains("选规格") ||
             allJoined.contains("点菜") || allJoined.contains("去结算") || allJoined.contains("打包费")

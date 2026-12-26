@@ -332,10 +332,13 @@ fun HomeSearchScreen(
                 }
             }
 
-            // 需要验证或未登录的单平台快捷处理条（同时提供「去验证」与模式 B「官方App抄价（0风控）」双通道）
+            // 需要验证或未登录的单平台快捷处理条（若该平台已成功返回真实门店，不再展示干扰性的切址提示条）
             val hints = searchResp?.platformHints.orEmpty()
-            val actionableHints = hints.entries.filter { (_, msg) ->
-                msg.contains("验证") || msg.contains("滑块") || msg.contains("登录") || msg.contains("风控") || msg.contains("冷却") || msg.contains("切址")
+            val candsMap = searchResp?.platformCandidates.orEmpty()
+            val actionableHints = hints.entries.filter { (plat, msg) ->
+                val hasShops = !candsMap[plat].isNullOrEmpty()
+                val hardBlock = msg.contains("验证") || msg.contains("滑块") || msg.contains("尚未登录") || msg.contains("去登录") || msg.contains("风控") || msg.contains("冷却")
+                hardBlock || (!hasShops && msg.contains("切址"))
             }
             if (actionableHints.isNotEmpty()) {
                 items(actionableHints, key = { "hint_${it.key}" }) { (plat, msg) ->

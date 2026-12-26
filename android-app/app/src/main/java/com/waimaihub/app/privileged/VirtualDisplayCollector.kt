@@ -11,6 +11,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 
 data class VirtualDisplayCollectResult(
     val success: Boolean,
@@ -23,16 +26,24 @@ data class VirtualDisplayCollectResult(
 )
 
 /**
- * 后台虚拟屏自动采集引擎（Tier 3 单 Root / Tier 2 内置无线 ADB / Tier 1 Shizuku 三档共用）：
- * 1. 自动确保 WaimaiCompanionService 无障碍伴侣处于开启状态；
- * 2. 创建临时 1080x2340 虚拟屏 -> am start --display <vdId> 直达目标门店 -> input -d <vdId> swipe 自动翻 3 屏；
- * 3. WaimaiCompanionService 通过 API 30+ getWindowsOnAllDisplays() 静默跨屏抄价入库；
- * 4. 采集完成后立即销毁临时虚拟屏，主屏 displayId=0 全程保持在 WaimaiHub 不受干扰。
+ * 真·无头后台虚拟屏自动采集引擎（Tier 4/3/2/1 共用）：
+ * 1. 彻底移除可见悬浮窗 overlay_display_devices 与会抢前台的 monkey / 主屏降级；
+ * 2. 通过 HeadlessDisplayDaemon (app_process64 + ImageReader Surface + OWN_DISPLAY_GROUP) 创建 100% 不可见离屏虚拟屏；
+ * 3. 若设备 ROM 阻止创建无头虚拟屏，直接安全返回 false，绝不弹出任何前台窗口打扰用户；
+ * 4. 配合 WaimaiXposedEntry 的 displayId>0 跳板锁定 + WaimaiCompanionService.triggerActiveScan，
+ *    全程静默采集，结束后立即销毁虚拟屏。
  */
 object VirtualDisplayCollector {
     private const val TAG = "VirtualDisplayCollector"
     private val collectMutex = Mutex()
-    private val DISPLAY_ID_RE = Regex("""mDisplayId=(\d+)""")
+    private val VD_ID_RE = Regex("""VD_ID=(\d+)""")
+
+    private class HeadlessSession(
+        val displayId: Int,
+        private val onClose: () -> Unit
+    ) {
+        fun close() = runCatching { onClose() }
+    }
 
     suspend fun collectShopInBackground(
         context: Context,
@@ -40,6 +51,8 @@ object VirtualDisplayCollector {
         platform: String,
         shopName: String,
         shopId: String? = null,
+        venderId: String? = null,
+        shopUrl: String? = null,
         deepLink: String? = null,
         swipePages: Int = 3,
         lsposedActive: Boolean = false
@@ -48,34 +61,8 @@ object VirtualDisplayCollector {
             val appCtx = context.applicationContext
             ensureCompanionEnabled(appCtx, backend)
 
-            val prevOverlay = PrivilegedShell.runWithBackend(
-                backend,
-                "settings get global overlay_display_devices",
-                timeoutMs = 4000L
-            ).output.trim().takeIf { it.isNotBlank() && it != "null" }
-
-            var createdOverlay = false
-            var targetDisplayId = findSecondaryDisplayId(backend)
-            if (targetDisplayId == null) {
-                val createRes = PrivilegedShell.runWithBackend(
-                    backend,
-                    "settings put global overlay_display_devices 1080x2340/420",
-                    timeoutMs = 5000L
-                )
-                if (createRes.isSuccess) {
-                    createdOverlay = true
-                    repeat(6) {
-                        delay(350L)
-                        targetDisplayId = findSecondaryDisplayId(backend)
-                        if (targetDisplayId != null) return@repeat
-                    }
-                }
-            }
-
-            val useVirtual = targetDisplayId != null
-            val displayId = targetDisplayId ?: if (ChannelPreferenceStore.isVdFallbackMainEnabled(appCtx)) {
-                0
-            } else {
+            val session = startHeadlessDisplay(appCtx, backend)
+            if (session == null || session.displayId <= 0) {
                 return@withContext VirtualDisplayCollectResult(
                     success = false,
                     usedDisplayId = -1,
@@ -83,38 +70,48 @@ object VirtualDisplayCollector {
                     backend = backend,
                     dishCount = 0,
                     snapshot = null,
-                    message = "当前系统未能创建后台虚拟屏"
+                    message = "当前系统暂不支持无头离屏虚拟屏（已跳过，绝不抢占主屏）"
                 )
             }
 
+            val displayId = session.displayId
             val beforeCount = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
             OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId)
 
             try {
-                val launched = launchTargetOnDisplay(appCtx, backend, displayId, platform, shopId, deepLink)
+                val launched = launchTargetOnDisplay(
+                    context = appCtx,
+                    backend = backend,
+                    displayId = displayId,
+                    platform = platform,
+                    shopId = shopId,
+                    venderId = venderId,
+                    shopUrl = shopUrl,
+                    deepLink = deepLink
+                )
                 if (!launched) {
                     return@withContext VirtualDisplayCollectResult(
                         success = false,
                         usedDisplayId = displayId,
-                        usedVirtualDisplay = useVirtual,
+                        usedVirtualDisplay = true,
                         backend = backend,
                         dishCount = 0,
                         snapshot = null,
-                        message = "未能拉起官方客户端，请确认已安装对应外卖 App"
+                        message = "未能解析该平台官方门店 DeepLink"
                     )
                 }
 
-                // 防止部分 OEM ROM 将目标任务抢到主屏 display=0：强制把 WaimaiHub 稳留在主屏
-                if (useVirtual) {
-                    delay(250L)
+                // 立即检查主屏 displayId=0 是否被目标 App 跳板抢占，若被抢占第一时间无感切回 WaimaiHub 并中止翻页
+                delay(450L)
+                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
                     PrivilegedShell.runWithBackend(
                         backend,
                         "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
-                        timeoutMs = 3000L
+                        timeoutMs = 2500L
                     )
                 }
 
-                // 等待门店页首屏渲染：若 LSPosed 已激活，提前检测到全量 JSON 入库即免划屏秒返回；同时主动触发一次跨屏抓树
+                // 等待门店页首屏渲染：若 LSPosed 已直读入库全量 JSON 菜品，直接免划屏秒返回
                 var fastLspCaptured = false
                 repeat(6) { idx ->
                     delay(450L)
@@ -129,56 +126,144 @@ object VirtualDisplayCollector {
                         }
                     }
                 }
-                // 后台自动翻页，每屏停顿并主动调用 WaimaiCompanionService.triggerActiveScan 跨屏读取，不依赖系统事件是否触发
+
                 if (!fastLspCaptured) {
-                    repeat(swipePages.coerceIn(1, 5)) {
+                    repeat(swipePages.coerceIn(1, 4)) {
                         PrivilegedShell.runWithBackend(
                             backend,
                             "input -d $displayId swipe 540 1760 540 760 320",
                             timeoutMs = 4500L
                         )
-                        delay(1150L)
+                        delay(1100L)
                         WaimaiCompanionService.triggerActiveScan(platform)
                     }
-                }
-
-                // 若降级到主屏执行，采集完毕立刻切回 WaimaiHub
-                if (!useVirtual) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "am start -n ${appCtx.packageName}/.MainActivity",
-                        timeoutMs = 4000L
-                    )
                 }
 
                 val snap = OfficialAppCompanionStore.findMatchingShop(platform, shopName)
                 val totalCount = snap?.dishes?.size ?: 0
                 val gained = (totalCount - beforeCount).coerceAtLeast(0)
-                val modeDesc = if (useVirtual) "后台虚拟屏(display=$displayId)" else "主屏自动代滑"
                 VirtualDisplayCollectResult(
                     success = totalCount > 0,
                     usedDisplayId = displayId,
-                    usedVirtualDisplay = useVirtual,
+                    usedVirtualDisplay = true,
                     backend = backend,
                     dishCount = totalCount,
                     snapshot = snap,
                     message = if (totalCount > 0) {
-                        "$modeDesc 采集完成：共 $totalCount 道菜（新增 $gained 道）"
+                        "无头虚拟屏(display=$displayId)采集完成：共 $totalCount 道菜（新增 $gained 道）"
                     } else {
-                        "$modeDesc 已翻页，暂未提取到新商品，可确认官方 App 已登录并进入门店页"
+                        "无头虚拟屏(display=$displayId)暂未提取到新商品"
                     }
                 )
             } finally {
-                if (createdOverlay) {
-                    val restoreCmd = if (prevOverlay != null) {
-                        "settings put global overlay_display_devices '$prevOverlay'"
-                    } else {
-                        "settings delete global overlay_display_devices"
-                    }
-                    PrivilegedShell.runWithBackend(backend, restoreCmd, timeoutMs = 4000L)
+                session.close()
+                // 清理完毕后若目标 App 仍在后台副屏遗留进程，不动主屏焦点
+                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
+                    PrivilegedShell.runWithBackend(
+                        backend,
+                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
+                        timeoutMs = 2500L
+                    )
                 }
             }
         }
+    }
+
+    /**
+     * 启动 100% 不可见无头离屏虚拟屏守护进程（ImageReader Surface，零悬浮窗）。
+     */
+    private fun startHeadlessDisplay(context: Context, backend: ShellBackend): HeadlessSession? {
+        val apkPath = runCatching { context.applicationInfo.sourceDir }.getOrNull().orEmpty()
+        if (apkPath.isBlank()) return null
+
+        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 1080 2340 420 28"
+
+        return when (backend) {
+            ShellBackend.ROOT -> startRootHeadlessProcess(daemonCmd)
+            ShellBackend.WIRELESS_ADB, ShellBackend.SHIZUKU -> startShellDetachedHeadless(backend, daemonCmd)
+        }
+    }
+
+    private fun startRootHeadlessProcess(daemonCmd: String): HeadlessSession? {
+        return runCatching {
+            val proc = ProcessBuilder("su", "-c", daemonCmd)
+                .redirectErrorStream(true)
+                .start()
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
+            val deadline = System.currentTimeMillis() + 3800L
+            var foundId = -1
+            while (System.currentTimeMillis() < deadline) {
+                if (reader.ready()) {
+                    val line = reader.readLine() ?: break
+                    Log.d(TAG, "HeadlessDaemon: $line")
+                    VD_ID_RE.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                        foundId = it
+                        break
+                    }
+                    if (line.startsWith("VD_ERR=")) break
+                } else if (!proc.isAlive) {
+                    break
+                } else {
+                    Thread.sleep(80L)
+                }
+            }
+            if (foundId > 0) {
+                HeadlessSession(foundId) {
+                    runCatching {
+                        proc.outputStream.write("STOP\n".toByteArray())
+                        proc.outputStream.flush()
+                    }
+                    if (!proc.waitFor(900L, TimeUnit.MILLISECONDS)) {
+                        proc.destroyForcibly()
+                    }
+                }
+            } else {
+                proc.destroyForcibly()
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun startShellDetachedHeadless(backend: ShellBackend, daemonCmd: String): HeadlessSession? {
+        val logFile = "/data/local/tmp/waimaihub_vd.log"
+        val pidFile = "/data/local/tmp/waimaihub_vd.pid"
+        val launchCmd = "rm -f $logFile $pidFile; ( $daemonCmd >$logFile 2>&1 & echo \$! >$pidFile ); sleep 1; cat $logFile"
+        val res = PrivilegedShell.runWithBackend(backend, launchCmd, timeoutMs = 5000L)
+        var foundId = VD_ID_RE.find(res.output)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+        if (foundId <= 0) {
+            repeat(4) {
+                Thread.sleep(350L)
+                val poll = PrivilegedShell.runWithBackend(backend, "cat $logFile 2>/dev/null", timeoutMs = 2500L).output
+                foundId = VD_ID_RE.find(poll)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
+                if (foundId > 0 || poll.contains("VD_ERR=")) return@repeat
+            }
+        }
+        return if (foundId > 0) {
+            HeadlessSession(foundId) {
+                PrivilegedShell.runWithBackend(
+                    backend,
+                    "if [ -f $pidFile ]; then kill \$(cat $pidFile) 2>/dev/null; fi; rm -f $logFile $pidFile",
+                    timeoutMs = 3000L
+                )
+            }
+        } else {
+            PrivilegedShell.runWithBackend(
+                backend,
+                "if [ -f $pidFile ]; then kill \$(cat $pidFile) 2>/dev/null; fi; rm -f $logFile $pidFile",
+                timeoutMs = 2500L
+            )
+            null
+        }
+    }
+
+    private fun isWaimaiHubForegroundOnMain(context: Context, backend: ShellBackend): Boolean {
+        val out = PrivilegedShell.runWithBackend(
+            backend,
+            "dumpsys activity activities | grep -m 3 'topResumedActivity\\|mResumedActivity'",
+            timeoutMs = 2500L
+        ).output
+        if (out.isBlank()) return true
+        return out.contains(context.packageName)
     }
 
     private fun ensureCompanionEnabled(context: Context, backend: ShellBackend) {
@@ -200,24 +285,14 @@ object VirtualDisplayCollector {
         PrivilegedShell.runWithBackend(backend, cmd, timeoutMs = 5000L)
     }
 
-    private fun findSecondaryDisplayId(backend: ShellBackend): Int? {
-        val out = PrivilegedShell.runWithBackend(
-            backend,
-            "dumpsys display | grep -E 'mDisplayId=' | head -n 30",
-            timeoutMs = 4000L
-        ).output
-        return DISPLAY_ID_RE.findAll(out)
-            .mapNotNull { it.groupValues[1].toIntOrNull() }
-            .filter { it > 0 }
-            .maxOrNull()
-    }
-
     private fun launchTargetOnDisplay(
         context: Context,
         backend: ShellBackend,
         displayId: Int,
         platform: String,
         shopId: String?,
+        venderId: String?,
+        shopUrl: String?,
         deepLink: String?
     ): Boolean {
         val preferredPkg = when (platform) {
@@ -230,10 +305,15 @@ object VirtualDisplayCollector {
         }
 
         val pkgFlag = if (!preferredPkg.isNullOrBlank()) "-p $preferredPkg " else ""
-        val links = AppLauncher.buildShopDeepLinks(platform, shopId, deepLink)
+        val links = AppLauncher.buildShopDeepLinks(
+            platform = platform,
+            shopId = shopId,
+            deepLink = deepLink,
+            venderId = venderId,
+            shopUrl = shopUrl
+        )
         for (link in links) {
             val safeLink = link.replace("'", "'\\''")
-            // 使用 --display + --windowingMode 1 + NEW_TASK|MULTIPLE_TASK(0x18000000)，绝不复用主屏任务、绝不使用 monkey 抢前台
             val res = PrivilegedShell.runWithBackend(
                 backend,
                 "am start --display $displayId --windowingMode 1 -f 0x18000000 $pkgFlag-a android.intent.action.VIEW -d '$safeLink'",
@@ -243,7 +323,7 @@ object VirtualDisplayCollector {
                 !res.output.contains("Error:", ignoreCase = true) &&
                 !res.output.contains("unable to resolve", ignoreCase = true)
             ) {
-                Log.i(TAG, "Launched $platform deepLink on display=$displayId (pkg=$preferredPkg)")
+                Log.i(TAG, "Launched $platform deepLink on headless display=$displayId (pkg=$preferredPkg)")
                 return true
             }
         }

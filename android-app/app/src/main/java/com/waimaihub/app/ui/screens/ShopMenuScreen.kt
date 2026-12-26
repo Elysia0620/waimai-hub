@@ -74,6 +74,7 @@ fun ShopMenuScreen(
     shop: AggregatedShop,
     loadingMenu: Boolean,
     aiRefining: Boolean,
+    aiReady: Boolean = false,
     menuStages: Map<String, PlatformStageStatus>,
     menuNotes: List<String>,
     menuItems: List<UnifiedMenuItem>,
@@ -83,6 +84,7 @@ fun ShopMenuScreen(
     loadingCategoryName: String? = null,
     onBack: () -> Unit,
     onForceRefresh: () -> Unit,
+    onTriggerAiAlign: () -> Unit = {},
     onOpenPlatform: (String) -> Unit,
     onRelayOfficialApp: (String) -> Unit = {},
     onLoadMeituanCategory: (tagId: String, tagName: String) -> Unit = { _, _ -> },
@@ -253,6 +255,36 @@ fun ShopMenuScreen(
                                         Text("AI精排中", style = MaterialTheme.typography.labelSmall, color = WaimaiColors.AiIndigo)
                                     }
                                 }
+                            }
+                        }
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(enabled = !aiRefining && !loadingMenu, onClick = onTriggerAiAlign),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (aiReady) WaimaiColors.AiIndigoSoft else WaimaiColors.SurfaceSubtle
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = "AI对齐",
+                                    tint = if (aiReady) WaimaiColors.AiIndigo else WaimaiColors.TextSecondary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        aiRefining -> "对齐中"
+                                        aiReady -> "AI对齐"
+                                        else -> "配AI"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (aiReady) WaimaiColors.AiIndigo else WaimaiColors.TextSecondary
+                                )
                             }
                         }
                         IconButton(onClick = onForceRefresh, enabled = !loadingMenu) {

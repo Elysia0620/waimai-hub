@@ -64,7 +64,9 @@ object OfficialAppCompanionStore {
 
     fun init(context: Context) {
         if (storageFile != null) return
-        val f = File(context.applicationContext.cacheDir, "waimai_companion_store_v1.json")
+        // 清理旧版 v1 缓存（避免历史误抓数据残留）
+        runCatching { File(context.applicationContext.cacheDir, "waimai_companion_store_v1.json").delete() }
+        val f = File(context.applicationContext.cacheDir, "waimai_companion_store_v2.json")
         storageFile = f
         if (f.exists()) {
             runCatching {

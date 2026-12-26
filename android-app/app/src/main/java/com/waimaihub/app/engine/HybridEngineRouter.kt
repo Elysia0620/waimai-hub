@@ -172,18 +172,29 @@ class LocalWebViewEngine(
         val caps = ChannelCapabilityManager.capabilities.value
         val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps) ?: return false to emptyList()
         val isLsp = caps.effectiveTier == ChannelTier.TIER4_LSPOSED
+
+        // 0. 若伴侣 / LSPosed 仓库内已有该门店最新收录（>=5 道），零延迟直接复用
+        val existingSnap = OfficialAppCompanionStore.findMatchingShop(platform, shopName)
+        if (existingSnap != null && existingSnap.dishes.size >= 5) {
+            val note = "${platformCn(platform)}命中 LSPosed/官方伴侣缓存（${existingSnap.dishes.size} 项，0风控）"
+            pNotes.add(note)
+            return true to existingSnap.dishes
+        }
+
         val res = VirtualDisplayCollector.collectShopInBackground(
             context = pool.appContext,
             backend = backend,
             platform = platform,
             shopName = shopName,
             shopId = sid,
+            venderId = cached.venderId,
+            shopUrl = cached.shopUrl,
             deepLink = cached.deepLink,
             swipePages = if (isLsp) 2 else 3,
             lsposedActive = isLsp
         )
         val snap = res.snapshot ?: OfficialAppCompanionStore.findMatchingShop(platform, shopName)
-        if (snap != null && snap.dishes.isNotEmpty()) {
+        if (snap != null && snap.dishes.size >= 3) {
             val mergedFr = (cached.fullReductions + snap.fullReductions)
                 .distinctBy { "${it.threshold}_${it.discount}" }
                 .sortedBy { it.threshold }
@@ -198,7 +209,7 @@ class LocalWebViewEngine(
                 promoTags = mergedTags
             )
             shopCache[cKey] = updatedShop
-            val label = if (isLsp) "LSPosed+虚拟屏" else "${caps.effectiveTier.shortBadge}后台虚拟屏"
+            val label = if (isLsp) "LSPosed+无头虚拟屏" else "${caps.effectiveTier.shortBadge}无头虚拟屏"
             val note = "${platformCn(platform)}已通过 $label 采集（${snap.dishes.size} 项，0 H5风控）"
             pNotes.add(note)
             menuPlatformCache[cKey] = CachedPlatformMenu(snap.dishes, listOf(note), System.currentTimeMillis())
@@ -207,11 +218,11 @@ class LocalWebViewEngine(
             }
             return true to snap.dishes
         }
-        if (cached.previewDishes.isNotEmpty() || isInRiskCooldown(platform)) {
-            pNotes.add("${platformCn(platform)}后台虚拟屏暂未提取到更多菜品（${res.message}），已避开 H5 风控并保留预览菜")
-            return true to cached.previewDishes
+        if (isInRiskCooldown(platform)) {
+            pNotes.add("${platformCn(platform)}处于 H5 冷却期，已保留已有菜品（可进官方 App 滑看秒同步）")
+            return true to (snap?.dishes?.ifEmpty { cached.previewDishes } ?: cached.previewDishes)
         }
-        pNotes.add("${platformCn(platform)}虚拟屏未命中菜品，自动尝试低频兜底")
+        // 无头虚拟屏暂未抓到足够商品时，无缝回落低频隐身 WebView 补齐完整菜单，避免空白或残缺菜单
         return false to emptyList()
     }
 

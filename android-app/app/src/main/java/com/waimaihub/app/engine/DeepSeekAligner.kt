@@ -296,18 +296,18 @@ class DeepSeekAligner(context: Context) {
                 val cand = tokens[j]
                 val sim = PlatformParsers.textSimilarity(anchor.norm, cand.norm)
                 val charHit = anchor.norm.toSet().intersect(cand.norm.toSet()).size
-                if (sim >= 0.30 || (charHit >= 2 && abs(anchor.dish.price - cand.dish.price) <= 12.0)) {
+                if (sim >= 0.20 || (charHit >= 1 && abs(anchor.dish.price - cand.dish.price) <= 15.0)) {
                     related.add(j to sim)
                 }
             }
-            related.sortedByDescending { it.second }.take(8).forEach { (j, _) ->
+            related.sortedByDescending { it.second }.take(12).forEach { (j, _) ->
                 visited[j] = true
                 bucket.add(tokens[j])
             }
             miniClusters.add(bucket)
         }
 
-        // 优先处理包含多平台潜在配对的簇，按 36 条/批打包（最多 4 批并行，覆盖 144 条未对齐商品）
+        // 优先处理包含多平台潜在配对的簇，按 40 条/批打包（最多 6 批并行，覆盖 240 条未对齐商品）
         val prioritizedClusters = miniClusters.sortedWith(
             compareByDescending<List<DishToken>> { cl -> cl.map { it.platform }.toSet().size }
                 .thenByDescending { it.size }
@@ -316,14 +316,14 @@ class DeepSeekAligner(context: Context) {
         val batches = mutableListOf<MutableList<DishToken>>()
         var curBatch = mutableListOf<DishToken>()
         for (cl in prioritizedClusters) {
-            if (curBatch.isNotEmpty() && curBatch.size + cl.size > 36) {
+            if (curBatch.isNotEmpty() && curBatch.size + cl.size > 40) {
                 batches.add(curBatch)
                 curBatch = mutableListOf()
-                if (batches.size >= 4) break
+                if (batches.size >= 6) break
             }
             curBatch.addAll(cl)
         }
-        if (curBatch.isNotEmpty() && batches.size < 4) {
+        if (curBatch.isNotEmpty() && batches.size < 6) {
             batches.add(curBatch)
         }
 

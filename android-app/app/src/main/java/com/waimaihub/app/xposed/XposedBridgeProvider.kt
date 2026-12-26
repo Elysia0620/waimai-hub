@@ -301,9 +301,13 @@ class XposedBridgeProvider : ContentProvider() {
     }
 
     /**
-     * 兜底解析京东原生 App 门店商品 JSON（兼容非数组 body 或 searchResultVOList）。
+     * 兜底解析京东秒送/到家原生 App 门店商品 JSON：严格校验秒送字段并剔除数码/网购商品，严防污染餐饮菜单。
      */
     private fun parseGenericNativeJdDishes(raw: String): List<PlatformDish> {
+        if (!raw.contains("\"prodList\"") && !raw.contains("\"packageFee\"") && !raw.contains("shop_bpaas")) {
+            return emptyList()
+        }
+        val nonFoodRe = Regex("""(手机|耳机|笔记本|显卡|电脑|平板|手表|机器人|相机|路由器|电视|空调|洗衣机|索尼|苹果|华为|红魔|努比亚|SONY|iPhone|iPad|nubia|PRO\+|Ultra)""", RegexOption.IGNORE_CASE)
         return runCatching {
             val root = json.parseToJsonElement(raw)
             val out = mutableListOf<PlatformDish>()
@@ -315,7 +319,7 @@ class XposedBridgeProvider : ContentProvider() {
                     is JsonObject -> {
                         val name = el["skuName"]?.jsonPrimitive?.contentOrNull?.trim()
                         val skuId = el["skuId"]?.jsonPrimitive?.contentOrNull?.trim()
-                        if (!name.isNullOrBlank() && !skuId.isNullOrBlank() && seen.add(skuId)) {
+                        if (!name.isNullOrBlank() && !skuId.isNullOrBlank() && !nonFoodRe.containsMatchIn(name) && seen.add(skuId)) {
                             val priceStr = el["realTimePrice"]?.jsonPrimitive?.contentOrNull
                                 ?: el["handPrice"]?.jsonPrimitive?.contentOrNull
                                 ?: el["jdPrice"]?.jsonPrimitive?.contentOrNull
@@ -324,7 +328,7 @@ class XposedBridgeProvider : ContentProvider() {
                                 ?: el["realTimePrice"]?.jsonPrimitive?.doubleOrNull
                                 ?: el["price"]?.jsonPrimitive?.doubleOrNull
                                 ?: 0.0
-                            if (price > 0.0) {
+                            if (price in 0.5..480.0) {
                                 out.add(
                                     PlatformDish(
                                         platform = "jd",

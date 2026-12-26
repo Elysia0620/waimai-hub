@@ -639,7 +639,7 @@ object PlatformParsers {
                         coupons = coupons,
                         previewDishes = dishes,
                         shopUrl = scheme,
-                        deepLink = "eleme://restaurant?restaurant_id=$sid",
+                        deepLink = "eleme://restaurants?restaurant_id=$sid",
                         logoUrl = eleLogo
                     )
                 )
@@ -759,6 +759,7 @@ object PlatformParsers {
         val shops = mutableListOf<PlatformShopCandidate>()
         val seenStoreIds = mutableSetOf<String>()
         var hasRecommendedFallback = false
+        var nonRecCount = 0
 
         fun scan(el: JsonElement) {
             when (el) {
@@ -771,6 +772,8 @@ object PlatformParsers {
                     if (!sid.isNullOrBlank() && !sName.isNullOrBlank() && seenStoreIds.add(sid)) {
                         if (el["rec"].asStr == "1") {
                             hasRecommendedFallback = true
+                        } else {
+                            nonRecCount++
                         }
                         val venderId = el["venderId"].asStr ?: ""
                         val prodArr = el["productVOList"].asArr
@@ -903,7 +906,7 @@ object PlatformParsers {
                                 coupons = coupons,
                                 previewDishes = dishes,
                                 shopUrl = storeUrl,
-                                deepLink = "openapp.jdmobile://virtual?params=${URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$sid"}""", "UTF-8")}",
+                                deepLink = "openapp.jdmobile://virtual?params=${URLEncoder.encode("""{"category":"jump","des":"m","url":"${storeUrl.replace("\\", "\\\\").replace("\"", "\\\"")}"}""", "UTF-8")}",
                                 logoUrl = jdLogo
                             )
                         )
@@ -914,7 +917,7 @@ object PlatformParsers {
             }
         }
         scan(result)
-        val noDirectMatchHint = if (cleaned.contains("抱歉，您附近没有") || hasRecommendedFallback) {
+        val noDirectMatchHint = if (nonRecCount == 0 && (cleaned.contains("抱歉，您附近没有") || hasRecommendedFallback)) {
             "京东当前收货地址附近暂无该品牌，返回了附近推荐店；点上方『京东(登录/切址)』切到本地收货地址即可同店比价"
         } else null
         return shops.take(8) to noDirectMatchHint

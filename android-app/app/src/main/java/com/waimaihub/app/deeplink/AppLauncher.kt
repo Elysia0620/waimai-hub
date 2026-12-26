@@ -17,31 +17,65 @@ object AppLauncher {
     }
 
     /**
-     * 统一构建各平台官方 App 门店 DeepLink 列表（美团同时兼容美团外卖 App 与主 App imeituan:// Scheme）。
+     * 统一构建各平台官方 App 门店 DeepLink 列表（全部经真机 dumpsys package 实测验证）：
+     * - 美团：imeituan://www.meituan.com/takeout/foods（美团主 App TransferActivity 精确匹配）+ meituanwaimai://
+     * - 饿了么：eleme://web?url=... + eleme://restaurants?restaurant_id=...（复数）+ eleme://catering?restaurant_id=...
+     * - 京东秒送：openapp.jdmobile://virtual?params={"category":"jump","des":"m","url":"https://hour.jd.com/msstore/index?..."}
+     *   （彻底弃用会跳进京东普通网购首页的旧 des="jddj"）
      */
     fun buildShopDeepLinks(
         platform: String,
         shopId: String?,
-        deepLink: String? = null
+        deepLink: String? = null,
+        venderId: String? = null,
+        shopUrl: String? = null
     ): List<String> = buildList {
-        if (!deepLink.isNullOrBlank()) add(deepLink)
         val cleanSid = shopId?.takeIf {
             !it.startsWith("mt_dom_") && !it.startsWith("ele_dom_") && !it.startsWith("cmp_")
         }
-        if (platform == "meituan" && !cleanSid.isNullOrBlank()) {
-            val enc = java.net.URLEncoder.encode(cleanSid, "UTF-8")
-            add("meituanwaimai://waimai.meituan.com/menu?poi_id_str=$enc")
-            add("imeituan://www.meituan.com/takeout/foods?poi_id_str=$enc")
-            add("imeituan://www.meituan.com/waimai/detail?poi_id_str=$enc")
+        val cleanVender = venderId?.takeIf { it.isNotBlank() && it != "-100" }
+
+        when (platform) {
+            "meituan" -> {
+                if (!cleanSid.isNullOrBlank()) {
+                    val enc = java.net.URLEncoder.encode(cleanSid, "UTF-8")
+                    add("imeituan://www.meituan.com/takeout/foods?poi_id_str=$enc")
+                    add("meituanwaimai://waimai.meituan.com/menu?poi_id_str=$enc")
+                    add("imeituan://www.meituan.com/waimai/detail?poi_id_str=$enc")
+                }
+                if (!deepLink.isNullOrBlank() && !deepLink.startsWith("meituanwaimai://")) add(deepLink)
+            }
+            "eleme" -> {
+                val targetWeb = shopUrl?.takeIf { it.startsWith("https://h5.ele.me/") }
+                    ?: cleanSid?.let { "https://h5.ele.me/2021001185671035/pages/ele-takeout-index/ele-takeout-index?shopId=${java.net.URLEncoder.encode(it, "UTF-8")}" }
+                if (!targetWeb.isNullOrBlank()) {
+                    add("eleme://web?url=${java.net.URLEncoder.encode(targetWeb, "UTF-8")}")
+                }
+                if (!cleanSid.isNullOrBlank()) {
+                    add("eleme://restaurants?restaurant_id=$cleanSid")
+                    add("eleme://catering?restaurant_id=$cleanSid")
+                }
+            }
+            "jd" -> {
+                val msstoreUrl = shopUrl?.takeIf { it.contains("hour.jd.com/msstore") }
+                    ?: cleanSid?.let { sid ->
+                        val vPart = if (!cleanVender.isNullOrBlank()) "venderId=$cleanVender&" else ""
+                        "https://hour.jd.com/msstore/index?${vPart}storeId=$sid"
+                    }
+                if (!msstoreUrl.isNullOrBlank()) {
+                    val escapedUrl = msstoreUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+                    val params = java.net.URLEncoder.encode(
+                        """{"category":"jump","des":"m","url":"$escapedUrl"}""",
+                        "UTF-8"
+                    )
+                    add("openapp.jdmobile://virtual?params=$params")
+                }
+            }
+            else -> {
+                if (!deepLink.isNullOrBlank()) add(deepLink)
+            }
         }
-        if (platform == "eleme" && !cleanSid.isNullOrBlank()) {
-            add("eleme://restaurant?restaurant_id=$cleanSid")
-        }
-        if (platform == "jd" && !cleanSid.isNullOrBlank()) {
-            val params = java.net.URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$cleanSid"}""", "UTF-8")
-            add("openapp.jdmobile://virtual?params=$params")
-        }
-    }
+    }.distinct()
 
     /**
      * 优先通过官方 DeepLink 唤起对应外卖 App 直达店铺（美团兼容主App与美团外卖App），失败则返回 false 由外层切入内嵌 H5 WebView。
@@ -51,9 +85,11 @@ object AppLauncher {
         platform: String,
         deepLink: String?,
         shopId: String?,
-        items: List<SelectedCartItem>
+        items: List<SelectedCartItem>,
+        venderId: String? = null,
+        shopUrl: String? = null
     ): Boolean {
-        val candidates = buildShopDeepLinks(platform, shopId, deepLink)
+        val candidates = buildShopDeepLinks(platform, shopId, deepLink, venderId, shopUrl)
         for (link in candidates) {
             val launched = runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {
@@ -80,13 +116,15 @@ object AppLauncher {
         platform: String,
         shopName: String,
         deepLink: String? = null,
-        shopId: String? = null
+        shopId: String? = null,
+        venderId: String? = null,
+        shopUrl: String? = null
     ): Boolean {
         if (shopName.isNotBlank()) {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("WaimaiHub店名", shopName))
         }
-        val deepLinks = buildShopDeepLinks(platform, shopId, deepLink)
+        val deepLinks = buildShopDeepLinks(platform, shopId, deepLink, venderId, shopUrl)
         for (link in deepLinks) {
             val ok = runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(link)).apply {

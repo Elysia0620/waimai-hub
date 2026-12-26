@@ -508,7 +508,10 @@ private fun WaimaiHubAppRoot(
                     platform = platform,
                     shopName = targetName,
                     shopId = cand?.shopId,
-                    deepLink = cand?.deepLink
+                    venderId = cand?.venderId,
+                    shopUrl = cand?.shopUrl,
+                    deepLink = cand?.deepLink,
+                    lsposedActive = caps.effectiveTier == ChannelTier.TIER4_LSPOSED
                 )
                 Toast.makeText(activity, res.message, Toast.LENGTH_LONG).show()
                 if (res.success) return@launch
@@ -530,7 +533,9 @@ private fun WaimaiHubAppRoot(
                 platform = platform,
                 shopName = targetName,
                 deepLink = cand?.deepLink,
-                shopId = cand?.shopId
+                shopId = cand?.shopId,
+                venderId = cand?.venderId,
+                shopUrl = cand?.shopUrl
             )
         }
     }
@@ -843,6 +848,7 @@ private fun WaimaiHubAppRoot(
                     shop = curShop,
                     loadingMenu = loadingMenu,
                     aiRefining = aiRefining,
+                    aiReady = aiConfig.isReady,
                     menuStages = menuStages,
                     menuNotes = menuNotes,
                     menuItems = menuItems,
@@ -858,6 +864,30 @@ private fun WaimaiHubAppRoot(
                         incompleteMeituanTags = emptyMap()
                     },
                     onForceRefresh = { openShop(curShop, forceRefresh = true) },
+                    onTriggerAiAlign = {
+                        if (!aiConfig.isReady) {
+                            showAiSettings = true
+                        } else if (!aiRefining) {
+                            aiRefining = true
+                            scope.launch {
+                                Toast.makeText(activity, "DeepSeek 正在深度语义对齐三端菜品...", Toast.LENGTH_SHORT).show()
+                                val resp = runCatching {
+                                    localEngine.realignCurrentMenu(curShop.displayName)
+                                }.getOrNull()
+                                if (resp != null && resp.items.isNotEmpty()) {
+                                    val prev = menuItems
+                                    menuItems = resp.items
+                                    menuNotes = resp.notes
+                                    cartQty = remapCartQty(prev, resp.items, cartQty)
+                                    val msg = resp.notes.firstOrNull { it.contains("AI") || it.contains("对齐") } ?: "AI 深度对齐完成"
+                                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(activity, "AI 对齐失败，请检查右上角 API Key 与地址连通性", Toast.LENGTH_LONG).show()
+                                }
+                                aiRefining = false
+                            }
+                        }
+                    },
                     onOpenPlatform = { openPlatformOverlay(it) },
                     onRelayOfficialApp = { plat -> relayOfficialApp(plat, curShop) },
                     onLoadMeituanCategory = { tagId, tagName ->
@@ -976,7 +1006,16 @@ private fun WaimaiHubAppRoot(
                             platformSkus = emptyMap()
                         )
                     }
-                    val launched = AppLauncher.launchPlatformApp(activity, res.platform, res.deepLink, res.shopId, selectedForLaunch)
+                    val platCand = curShopForQuote.platforms[res.platform]
+                    val launched = AppLauncher.launchPlatformApp(
+                        context = activity,
+                        platform = res.platform,
+                        deepLink = res.deepLink,
+                        shopId = res.shopId,
+                        items = selectedForLaunch,
+                        venderId = platCand?.venderId,
+                        shopUrl = platCand?.shopUrl
+                    )
                     if (!launched) {
                         quoteResp = null
                         openPlatformOverlay(res.platform)

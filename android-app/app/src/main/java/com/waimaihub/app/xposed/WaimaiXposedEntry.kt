@@ -1,8 +1,12 @@
 package com.waimaihub.app.xposed
 
+import android.app.Activity
+import android.app.ActivityOptions
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -65,6 +69,11 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
 
         val platform = PKG_TO_PLATFORM[pkg] ?: return
         val cl = lpparam.classLoader
+
+        // 0. 后台虚拟屏跳板锁屏保护：仅当目标 Activity 正运行在无头虚拟屏（displayId > 0）时，
+        //    自动将其内部 startActivityForResult 跳转锁定在同一个 displayId，彻底杜绝美团/饿了么/京东跳板切回主屏前台！
+        //    （正常在主屏 displayId=0 使用官方 App 时完全零干预）
+        hookVirtualDisplayLock()
 
         // 1. 捕获 Application Context 并上报心跳
         runCatching {
@@ -206,12 +215,54 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 else -> null
             }
             "jd" -> when {
-                raw.contains("\"prodList\"") || raw.contains("\"searchResultVOList\"") ||
-                    (raw.contains("\"skuName\"") && (raw.contains("\"realTimePrice\"") || raw.contains("\"skuId\""))) -> "menu"
-                raw.contains("\"storeId\"") && raw.contains("\"storeName\"") -> "search"
+                // 严格限定京东秒送 / 到家门店菜单接口，绝不拦截京东主站网购商品推荐流（防止索尼耳机/手机污染外卖菜单）
+                raw.contains("\"prodList\"") && (raw.contains("\"cateName\"") || raw.contains("\"skuId\"")) -> "menu"
+                raw.contains("shop_bpaas_prodlist", ignoreCase = true) -> "menu"
+                raw.contains("\"storeId\"") && raw.contains("\"venderId\"") && raw.contains("\"realTimePrice\"") && raw.contains("\"packageFee\"") -> "menu"
+                raw.contains("\"storeBestCouponVO\"") || (raw.contains("\"storeId\"") && raw.contains("\"storeName\"") && raw.contains("\"productVOList\"")) -> "search"
                 else -> null
             }
             else -> null
+        }
+    }
+
+    private fun hookVirtualDisplayLock() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java,
+                "startActivityForResult",
+                Intent::class.java,
+                Int::class.javaPrimitiveType,
+                Bundle::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val act = param.thisObject as? Activity ?: return
+                        val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            runCatching { act.display?.displayId ?: 0 }.getOrDefault(0)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            runCatching { act.windowManager?.defaultDisplay?.displayId ?: 0 }.getOrDefault(0)
+                        }
+                        if (dispId <= 0) return
+
+                        val existingBundle = param.args[2] as? Bundle
+                        val opts = ActivityOptions.makeBasic().apply {
+                            setLaunchDisplayId(dispId)
+                        }.toBundle()
+                        if (existingBundle != null) {
+                            opts.putAll(existingBundle)
+                            opts.putInt("android.activity.launchDisplayId", dispId)
+                        }
+                        param.args[2] = opts
+
+                        val intent = param.args[0] as? Intent
+                        if (intent != null) {
+                            intent.flags = intent.flags and Intent.FLAG_ACTIVITY_REORDER_TO_FRONT.inv()
+                        }
+                    }
+                }
+            )
         }
     }
 
