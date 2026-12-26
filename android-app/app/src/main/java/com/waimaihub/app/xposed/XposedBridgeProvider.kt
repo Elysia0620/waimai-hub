@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.engine.PlatformParsers
@@ -22,7 +23,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.ByteArrayInputStream
 import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
 
 /**
  * Tier 4 本地安全 IPC Provider：
@@ -95,6 +98,7 @@ class XposedBridgeProvider : ContentProvider() {
                 } else {
                     JdGeoInfo()
                 }
+                Log.i(TAG, "GET_GEO caller=$caller arg=${arg.orEmpty()} -> (${info.lat},${info.lng}) area=${info.areaStr("-")}")
                 Bundle().apply {
                     putDouble("lat", info.lat)
                     putDouble("lng", info.lng)
@@ -111,7 +115,7 @@ class XposedBridgeProvider : ContentProvider() {
             METHOD_PUSH_JSON -> {
                 val platform = extras?.getString("platform").orEmpty()
                 val kind = extras?.getString("kind").orEmpty()
-                val payload = extras?.getString("json").orEmpty()
+                val payload = extractPayload(extras)
                 val shopHint = extras?.getString("shopName").orEmpty()
                 val urlHint = extras?.getString("url").orEmpty()
                 if (kind == "diag") {
@@ -138,6 +142,28 @@ class XposedBridgeProvider : ContentProvider() {
             }
             else -> null
         }
+    }
+
+    private fun extractPayload(extras: Bundle?): String {
+        if (extras == null) return ""
+        val fd = runCatching {
+            @Suppress("DEPRECATION")
+            extras.getParcelable<ParcelFileDescriptor>("json_fd")
+        }.getOrNull()
+        if (fd != null) {
+            return runCatching {
+                ParcelFileDescriptor.AutoCloseInputStream(fd).use { ins ->
+                    GZIPInputStream(ins).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }
+            }.getOrDefault("")
+        }
+        val gz = extras.getByteArray("json_gz")
+        if (gz != null && gz.isNotEmpty()) {
+            return runCatching {
+                GZIPInputStream(ByteArrayInputStream(gz)).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            }.getOrDefault("")
+        }
+        return extras.getString("json").orEmpty()
     }
 
     private fun ingestPayload(platform: String, kind: String, rawJson: String, shopHint: String, urlHint: String = "") {

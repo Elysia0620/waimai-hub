@@ -223,14 +223,29 @@ object XposedStatusBridge {
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 15; Mobile) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36")
             }
             conn.outputStream.use { it.write(form.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            val respText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val respText = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                Log.w(TAG, "fetchJdAreaCompletion http=$code body=${respText.take(180)}")
+                return null
+            }
             val root = JSONObject(respText)
-            if (root.optString("code") != "0") return null
-            val b = root.optJSONObject("body") ?: return null
+            if (root.optString("code") != "0") {
+                Log.w(TAG, "fetchJdAreaCompletion code=${root.optString("code")} body=${respText.take(180)}")
+                return null
+            }
+            val b = root.optJSONObject("body")
+            if (b == null) {
+                Log.w(TAG, "fetchJdAreaCompletion missing body: ${respText.take(180)}")
+                return null
+            }
             val pid = b.optInt("provinceId", 0)
             val cid = b.optInt("cityId", 0)
-            if (pid <= 0 || cid <= 0) return null
+            if (pid <= 0 || cid <= 0) {
+                Log.w(TAG, "fetchJdAreaCompletion empty ids pid=$pid cid=$cid body=${respText.take(180)}")
+                return null
+            }
             JdGeoInfo(
                 lat = lat,
                 lng = lng,

@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.util.Base64
 import android.view.View
 import android.webkit.ValueCallback
@@ -23,6 +24,7 @@ import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.URLEncoder
 import java.util.Collections
@@ -32,6 +34,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -294,9 +297,12 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         }.removePrefix("window.")
                         if (rawCb.isBlank()) return
 
+                        val view = (targetView as? View) ?: (lastVdJdWebView?.get() as? View) ?: return
+                        view.context?.applicationContext?.let { appCtx ->
+                            appRef.compareAndSet(null, appCtx)
+                        }
                         val geo = resolveGeoForUrl("") ?: return
                         if (!geo.hasArea) return
-                        val view = (targetView as? View) ?: (lastVdJdWebView?.get() as? View) ?: return
                         val evalTarget: Any = view
 
                         val shortAddr = geo.townName.ifBlank { geo.countyName }.ifBlank { geo.cityName }
@@ -433,6 +439,11 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val target = param.thisObject ?: return
                         val url = param.args?.firstOrNull() as? String ?: return
+                        (target as? View)?.context?.applicationContext?.let { appCtx ->
+                            if (appRef.compareAndSet(null, appCtx)) {
+                                sendPing(appCtx)
+                            }
+                        }
                         val onVd = isViewOnVirtualDisplay(target)
                         if (platform == "jd" && (onVd || url.contains("_wmlat="))) {
                             lastVdJdWebView = WeakReference(target)
@@ -694,7 +705,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     if(!b||(!isDiag&&b.length<80))return;
                     var t=b.trim();
                     if(!(t[0]==='{'||t[0]==='['||/^[a-zA-Z0-9_${'$'}]+\s*\(\s*[\{\[]/.test(t)))return;
-                    var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,1500000);
+                    var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,3000000);
                     var q=window.__WM_XP_Q__;
                     if(q&&q.length<48){q.push(pkt);}
                   }catch(e){}
@@ -867,7 +878,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                           try{
                             var rt=this.responseText||'';
                             if(/search_lbsChannelSearch/i.test(u)){
-                              sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'xhr',st:this.status,len:rt.length,head:rt.slice(0,280)}));
+                              sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'xhr',st:this.status,len:rt.length,area:'$wmAreaDash',req:bodyPreview(body).slice(0,220),head:rt.slice(0,220)}));
                             }
                             if(matchUrl(u))sendCap(u,rt);
                           }catch(e){}
@@ -943,7 +954,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     private fun inspectAndForward(platform: String, raw: String, urlHint: String = "") {
         val len = raw.length
         val isDiag = urlHint.startsWith("__DIAG__:")
-        if ((!isDiag && len < 60) || len > 2_000_000) return
+        if ((!isDiag && len < 60) || len > 4_000_000) return
         val trimmedStart = raw.firstOrNull { !it.isWhitespace() } ?: return
         if (trimmedStart != '{' && trimmedStart != '[') return
 
@@ -957,13 +968,38 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         val ctx = appRef.get() ?: return
         dispatcher.execute {
             runCatching {
+                var clientPipeRead: ParcelFileDescriptor? = null
                 val bundle = Bundle().apply {
                     putString("platform", platform)
                     putString("kind", kind)
-                    putString("json", raw)
                     if (urlHint.isNotBlank()) putString("url", urlHint)
+                    if (raw.length > 32_000) {
+                        val bos = ByteArrayOutputStream(minOf(raw.length / 4, 65536))
+                        GZIPOutputStream(bos).use { it.write(raw.toByteArray(Charsets.UTF_8)) }
+                        val gz = bos.toByteArray()
+                        if (gz.size <= 240_000) {
+                            putByteArray("json_gz", gz)
+                        } else {
+                            val pipe = ParcelFileDescriptor.createPipe()
+                            clientPipeRead = pipe[0]
+                            Thread {
+                                runCatching {
+                                    ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { it.write(gz) }
+                                }
+                            }.apply { isDaemon = true }.start()
+                            putParcelable("json_fd", pipe[0])
+                        }
+                    } else {
+                        putString("json", raw)
+                    }
                 }
-                ctx.contentResolver.call(BRIDGE_URI, XposedBridgeProvider.METHOD_PUSH_JSON, null, bundle)
+                val res = ctx.contentResolver.call(BRIDGE_URI, XposedBridgeProvider.METHOD_PUSH_JSON, null, bundle)
+                runCatching { clientPipeRead?.close() }
+                if (res == null) {
+                    XposedBridge.log("$TAG push null [$platform/$kind] len=$len")
+                }
+            }.onFailure {
+                XposedBridge.log("$TAG push err [$platform/$kind] len=$len: ${it.message}")
             }
         }
     }
