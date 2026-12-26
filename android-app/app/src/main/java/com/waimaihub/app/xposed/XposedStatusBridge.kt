@@ -1,13 +1,16 @@
 package com.waimaihub.app.xposed
 
 import android.content.Context
+import android.os.Binder
 import android.util.Log
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -56,6 +59,9 @@ object XposedStatusBridge {
     private val geoResolveLock = Any()
     private val geoExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "waimaihub-jd-geo").apply { isDaemon = true }
+    }
+    private val httpExecutor = Executors.newCachedThreadPool { r ->
+        Thread(r, "waimaihub-jd-geo-http").apply { isDaemon = true }
     }
     @Volatile
     private var geoLat: Double = 0.0
@@ -166,7 +172,19 @@ object XposedStatusBridge {
                     }
                 }
             }
-            val resolved = fetchJdAreaCompletion(lat, lng)
+            // 关键：跨进程 ContentProvider.call() 会继承调用方 UI 线程的 Binder StrictMode，
+            // 直接在 Binder 线程发网络会抛 NetworkOnMainThreadException(message=null)；必须切到独立工作线程执行！
+            val resolved = runCatching {
+                val token = Binder.clearCallingIdentity()
+                try {
+                    httpExecutor.submit(Callable { fetchJdAreaCompletion(lat, lng) })
+                        .get(3500L, TimeUnit.MILLISECONDS)
+                } finally {
+                    Binder.restoreCallingIdentity(token)
+                }
+            }.onFailure {
+                Log.w(TAG, "ensureJdGeoResolved submit failed: ${it.javaClass.simpleName}: ${it.message}")
+            }.getOrNull()
             if (resolved != null && resolved.hasArea) {
                 cachedJdAreaKey = key
                 cachedJdGeo = resolved
@@ -259,7 +277,7 @@ object XposedStatusBridge {
                 townName = b.optString("townName", "")
             )
         } catch (t: Throwable) {
-            Log.w(TAG, "fetchJdAreaCompletion failed: ${t.message}")
+            Log.w(TAG, "fetchJdAreaCompletion failed: ${t.javaClass.simpleName}: ${t.message}")
             null
         } finally {
             conn?.disconnect()
