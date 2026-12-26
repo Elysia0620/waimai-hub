@@ -1374,7 +1374,8 @@ object PlatformParsers {
     }
 
     fun parseJdStoreProdList(rawBody: String): List<PlatformDish> {
-        val root = runCatching { json.parseToJsonElement(rawBody).asObj }.getOrNull() ?: return emptyList()
+        val cleaned = stripJsonp(rawBody)
+        val root = runCatching { json.parseToJsonElement(cleaned).asObj }.getOrNull() ?: return emptyList()
         val dishes = mutableListOf<PlatformDish>()
         val seen = mutableSetOf<String>()
 
@@ -1516,6 +1517,15 @@ object PlatformParsers {
                         if (k == "prodList" || k == "productList" || k == "productVOList" || k == "wareList") continue
                         if (v is JsonObject || v is JsonArray) {
                             walk(v, nextCat, depth + 1)
+                        } else if (v is JsonPrimitive && v.isString) {
+                            val s = v.content.trim()
+                            if (s.length > 40 && (s.startsWith("{") || s.startsWith("[")) &&
+                                (s.contains("skuId") || s.contains("prodList") || s.contains("skuName"))
+                            ) {
+                                runCatching { json.parseToJsonElement(s) }.getOrNull()?.let { nested ->
+                                    walk(nested, nextCat, depth + 1)
+                                }
+                            }
                         }
                     }
                 }

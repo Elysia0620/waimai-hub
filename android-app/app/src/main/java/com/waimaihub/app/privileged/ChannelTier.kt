@@ -1,6 +1,7 @@
 package com.waimaihub.app.privileged
 
 import android.content.Context
+import android.os.Build
 
 enum class ChannelTier(
     val level: Int,
@@ -65,10 +66,18 @@ data class ChannelCapabilities(
     val writeSecureSettingsGranted: Boolean = false,
     val selectedMode: String = MODE_AUTO,
     val bootAutoRecover: Boolean = true,
+    val vdSelfTestStatus: String = VD_TEST_UNKNOWN,
+    val vdPrimaryEnabled: Boolean = true,
     val effectiveTier: ChannelTier = ChannelTier.TIER0_WEBVIEW
 ) {
     val canRunVirtualDisplay: Boolean
         get() = hasRoot || wirelessAdbConnected || shizukuAuthorized
+
+    val isFullVirtualDisplayActive: Boolean
+        get() = canRunVirtualDisplay &&
+            selectedMode != ChannelTier.TIER0_WEBVIEW.id &&
+            vdPrimaryEnabled &&
+            vdSelfTestStatus != VD_TEST_FAILED
 
     fun isTierReady(tier: ChannelTier): Boolean = when (tier) {
         ChannelTier.TIER4_LSPOSED -> lsposedActive
@@ -80,6 +89,9 @@ data class ChannelCapabilities(
 
     companion object {
         const val MODE_AUTO = "auto"
+        const val VD_TEST_UNKNOWN = "unknown"
+        const val VD_TEST_PASSED = "passed"
+        const val VD_TEST_FAILED = "failed"
     }
 }
 
@@ -88,7 +100,9 @@ object ChannelPreferenceStore {
     private const val KEY_MODE = "channel_selected_mode"
     private const val KEY_BOOT_RECOVER = "boot_auto_recover"
     private const val KEY_VD_FALLBACK_MAIN = "vd_fallback_main"
-    private const val KEY_AUTO_VD_ON_MENU = "auto_vd_on_menu"
+    private const val KEY_VD_PRIMARY_V2 = "vd_primary_pipeline_v2"
+    private const val KEY_VD_SELFTEST_STATUS = "vd_selftest_status"
+    private const val KEY_VD_SELFTEST_FP = "vd_selftest_fingerprint"
 
     fun getSelectedMode(context: Context): String {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -121,17 +135,38 @@ object ChannelPreferenceStore {
     }
 
     /**
-     * 进店自动启动后台无头虚拟屏（默认关闭以防部分第三方魔改 ROM 电源管理冲突；用户可在五档通道中心手动开启，或仅在点「官方App抄价」时按需触发）。
+     * 全链路虚拟屏优先（搜店 + 进店优先通过后台无头虚拟屏直采官方 App，免 H5 登录；无权限或 ROM 自检失败时自动回落隐身 WebView 兜底）。
+     * 默认开启（v1.4.0）：配合 DESTROY_CONTENT_ON_REMOVAL 与安全自检熔断，既免登录又绝不抢前台/假死。
      */
-    fun isAutoVdOnMenuEnabled(context: Context): Boolean {
+    fun isVirtualDisplayPrimaryEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_VD_ON_MENU, false)
+            .getBoolean(KEY_VD_PRIMARY_V2, true)
     }
 
-    fun setAutoVdOnMenuEnabled(context: Context, enabled: Boolean) {
+    fun setVirtualDisplayPrimaryEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_AUTO_VD_ON_MENU, enabled)
+            .putBoolean(KEY_VD_PRIMARY_V2, enabled)
+            .apply()
+    }
+
+    fun isAutoVdOnMenuEnabled(context: Context): Boolean = isVirtualDisplayPrimaryEnabled(context)
+
+    fun setAutoVdOnMenuEnabled(context: Context, enabled: Boolean) = setVirtualDisplayPrimaryEnabled(context, enabled)
+
+    fun getVdSelfTestStatus(context: Context): String {
+        val sp = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val fp = sp.getString(KEY_VD_SELFTEST_FP, "").orEmpty()
+        if (fp != Build.FINGERPRINT) return ChannelCapabilities.VD_TEST_UNKNOWN
+        return sp.getString(KEY_VD_SELFTEST_STATUS, ChannelCapabilities.VD_TEST_UNKNOWN)
+            ?: ChannelCapabilities.VD_TEST_UNKNOWN
+    }
+
+    fun setVdSelfTestStatus(context: Context, status: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_VD_SELFTEST_FP, Build.FINGERPRINT)
+            .putString(KEY_VD_SELFTEST_STATUS, status)
             .apply()
     }
 }

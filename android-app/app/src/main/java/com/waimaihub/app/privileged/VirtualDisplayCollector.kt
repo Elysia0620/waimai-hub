@@ -6,6 +6,7 @@ import com.waimaihub.app.companion.CompanionShopSnapshot
 import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.companion.WaimaiCompanionService
 import com.waimaihub.app.deeplink.AppLauncher
+import com.waimaihub.app.model.PlatformShopCandidate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +23,15 @@ data class VirtualDisplayCollectResult(
     val backend: ShellBackend,
     val dishCount: Int,
     val snapshot: CompanionShopSnapshot?,
+    val message: String
+)
+
+data class VirtualDisplaySearchResult(
+    val success: Boolean,
+    val usedDisplayId: Int,
+    val backend: ShellBackend,
+    val candidates: List<PlatformShopCandidate>,
+    val source: String,
     val message: String
 )
 
@@ -45,6 +55,165 @@ object VirtualDisplayCollector {
         fun close() = runCatching { onClose() }
     }
 
+    /**
+     * 2 秒安全自检：创建空无头虚拟屏并确认主屏 Display 0 仍保持 ON 状态，通过后即允许全链路虚拟屏优先；
+     * 若 ROM 不支持或触发异常，自动标记失败并无感回落 WebView 兜底。
+     */
+    suspend fun runSafetySelfTest(context: Context, backend: ShellBackend): Boolean = collectMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val appCtx = context.applicationContext
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 4)
+            if (session == null || session.displayId <= 0) {
+                ChannelPreferenceStore.setVdSelfTestStatus(appCtx, ChannelCapabilities.VD_TEST_FAILED)
+                return@withContext false
+            }
+            var ok = false
+            try {
+                delay(350L)
+                val stateOut = PrivilegedShell.runWithBackend(
+                    backend,
+                    "dumpsys display | grep -m 4 -E 'Display State=|mScreenState='",
+                    timeoutMs = 2500L
+                ).output
+                ok = stateOut.isBlank() || stateOut.contains("ON", ignoreCase = true)
+            } finally {
+                session.close()
+            }
+            ChannelPreferenceStore.setVdSelfTestStatus(
+                appCtx,
+                if (ok) ChannelCapabilities.VD_TEST_PASSED else ChannelCapabilities.VD_TEST_FAILED
+            )
+            Log.i(TAG, "Headless VD self-test result=$ok (displayId=${session.displayId})")
+            ok
+        }
+    }
+
+    /**
+     * 全链路后台无头虚拟屏搜店（Tier 4 LSPosed 直读 JSON 优先，Tier 3/2/1 无障碍伴侣扫卡片兜底）：
+     * 直接复用官方 App 自身已登录态，无需在 WaimaiHub 外部再登一遍 H5！
+     */
+    suspend fun searchPlatformInBackground(
+        context: Context,
+        backend: ShellBackend,
+        platform: String,
+        keyword: String,
+        lsposedActive: Boolean = false
+    ): VirtualDisplaySearchResult = collectMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val appCtx = context.applicationContext
+            if (!AppLauncher.isOfficialAppInstalled(appCtx, platform)) {
+                return@withContext VirtualDisplaySearchResult(
+                    success = false,
+                    usedDisplayId = -1,
+                    backend = backend,
+                    candidates = emptyList(),
+                    source = "none",
+                    message = "未安装官方客户端"
+                )
+            }
+            ensureCompanionEnabled(appCtx, backend)
+
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 18)
+            if (session == null || session.displayId <= 0) {
+                return@withContext VirtualDisplaySearchResult(
+                    success = false,
+                    usedDisplayId = -1,
+                    backend = backend,
+                    candidates = emptyList(),
+                    source = "none",
+                    message = "当前系统暂不支持无头虚拟屏"
+                )
+            }
+
+            val displayId = session.displayId
+            val sinceMs = System.currentTimeMillis()
+            OfficialAppCompanionStore.setActiveSearch(platform, keyword)
+
+            try {
+                val links = AppLauncher.buildSearchDeepLinks(platform, keyword)
+                val launched = launchLinksOnDisplay(appCtx, backend, displayId, platform, links)
+                if (!launched) {
+                    return@withContext VirtualDisplaySearchResult(
+                        success = false,
+                        usedDisplayId = displayId,
+                        backend = backend,
+                        candidates = emptyList(),
+                        source = "none",
+                        message = "未能拉起官方搜索页"
+                    )
+                }
+
+                // 防跳板抢主屏
+                delay(420L)
+                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
+                    PrivilegedShell.runWithBackend(
+                        backend,
+                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
+                        timeoutMs = 2500L
+                    )
+                }
+
+                var resultList: List<PlatformShopCandidate> = emptyList()
+                var source = "none"
+                val maxWaitMs = if (lsposedActive) 5600L else 4800L
+                val deadline = System.currentTimeMillis() + maxWaitMs
+                var a11yTried = false
+
+                while (System.currentTimeMillis() < deadline) {
+                    val lspBatch = OfficialAppCompanionStore.getSearchCandidatesSince(platform, sinceMs)
+                    if (lspBatch != null && lspBatch.candidates.isNotEmpty()) {
+                        resultList = lspBatch.candidates
+                        source = lspBatch.source
+                        delay(260L)
+                        // 若短时间内还有更完整批次，取最新一批
+                        OfficialAppCompanionStore.getSearchCandidatesSince(platform, sinceMs)?.let { latest ->
+                            if (latest.candidates.size >= resultList.size) {
+                                resultList = latest.candidates
+                                source = latest.source
+                            }
+                        }
+                        break
+                    }
+                    val elapsed = System.currentTimeMillis() - sinceMs
+                    if ((!lsposedActive && elapsed >= 2600L) || (lsposedActive && elapsed >= 3800L && !a11yTried)) {
+                        a11yTried = true
+                        val a11yList = WaimaiCompanionService.triggerSearchScan(platform, keyword)
+                        if (a11yList.isNotEmpty()) {
+                            resultList = a11yList
+                            source = "accessibility"
+                            if (!lsposedActive) break
+                        }
+                    }
+                    delay(320L)
+                }
+
+                VirtualDisplaySearchResult(
+                    success = resultList.isNotEmpty(),
+                    usedDisplayId = displayId,
+                    backend = backend,
+                    candidates = resultList,
+                    source = source,
+                    message = if (resultList.isNotEmpty()) {
+                        "无头虚拟屏($source)搜到 ${resultList.size} 家门店"
+                    } else {
+                        "无头虚拟屏暂未截获门店列表"
+                    }
+                )
+            } finally {
+                OfficialAppCompanionStore.clearActiveSearch(platform)
+                session.close()
+                delay(180L)
+                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
+                    PrivilegedShell.runWithBackend(
+                        backend,
+                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
+                        timeoutMs = 2500L
+                    )
+                }
+            }
+        }
+    }
+
     suspend fun collectShopInBackground(
         context: Context,
         backend: ShellBackend,
@@ -61,7 +230,7 @@ object VirtualDisplayCollector {
             val appCtx = context.applicationContext
             ensureCompanionEnabled(appCtx, backend)
 
-            val session = startHeadlessDisplay(appCtx, backend)
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 24)
             if (session == null || session.displayId <= 0) {
                 return@withContext VirtualDisplayCollectResult(
                     success = false,
@@ -111,20 +280,39 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 等待门店页首屏渲染：若 LSPosed 已直读入库全量 JSON 菜品，直接免划屏秒返回
+                // 等待门店页首屏渲染与 LSPosed 直读流稳定（美团/饿了么约 2~3.5s，京东等自动分类步进收齐多批 prodlist_batch）
                 var fastLspCaptured = false
-                repeat(6) { idx ->
+                val targetWaitMs = if (lsposedActive && platform == "jd") 8200L else if (lsposedActive) 4500L else 2800L
+                val waitDeadline = System.currentTimeMillis() + targetWaitMs
+                var lastDishCnt = beforeCount
+                var lastChangeAt = System.currentTimeMillis()
+                var pollIdx = 0
+                while (System.currentTimeMillis() < waitDeadline) {
                     delay(450L)
-                    if (idx >= 3) {
+                    pollIdx++
+                    if (pollIdx >= 3) {
                         WaimaiCompanionService.triggerActiveScan(platform)
                     }
+                    val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
+                    if (curCnt > lastDishCnt) {
+                        lastDishCnt = curCnt
+                        lastChangeAt = System.currentTimeMillis()
+                    }
                     if (lsposedActive) {
-                        val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
-                        if (curCnt >= beforeCount + 8) {
+                        val quietMs = System.currentTimeMillis() - lastChangeAt
+                        val enoughForFastExit = when (platform) {
+                            "jd" -> curCnt >= 55 || (curCnt >= 24 && quietMs >= 1800L)
+                            else -> curCnt >= beforeCount + 12 && quietMs >= 1100L
+                        }
+                        if (enoughForFastExit) {
                             fastLspCaptured = true
-                            return@repeat
+                            break
                         }
                     }
+                }
+                if (lsposedActive && !fastLspCaptured) {
+                    val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
+                    if (curCnt >= beforeCount + 8) fastLspCaptured = true
                 }
 
                 if (!fastLspCaptured) {
@@ -172,11 +360,12 @@ object VirtualDisplayCollector {
     /**
      * 启动 100% 不可见无头离屏虚拟屏守护进程（ImageReader Surface，零悬浮窗）。
      */
-    private fun startHeadlessDisplay(context: Context, backend: ShellBackend): HeadlessSession? {
+    private fun startHeadlessDisplay(context: Context, backend: ShellBackend, maxLifeSec: Int = 24): HeadlessSession? {
         val apkPath = runCatching { context.applicationInfo.sourceDir }.getOrNull().orEmpty()
         if (apkPath.isBlank()) return null
 
-        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 1080 2340 420 28"
+        val safeLife = maxLifeSec.coerceIn(3, 45)
+        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 1080 2340 420 $safeLife"
 
         return when (backend) {
             ShellBackend.ROOT -> startRootHeadlessProcess(daemonCmd)
@@ -296,6 +485,23 @@ object VirtualDisplayCollector {
         shopUrl: String?,
         deepLink: String?
     ): Boolean {
+        val links = AppLauncher.buildShopDeepLinks(
+            platform = platform,
+            shopId = shopId,
+            deepLink = deepLink,
+            venderId = venderId,
+            shopUrl = shopUrl
+        )
+        return launchLinksOnDisplay(context, backend, displayId, platform, links)
+    }
+
+    private fun launchLinksOnDisplay(
+        context: Context,
+        backend: ShellBackend,
+        displayId: Int,
+        platform: String,
+        links: List<String>
+    ): Boolean {
         val preferredPkg = when (platform) {
             "meituan" -> listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan")
             "eleme" -> listOf("me.ele")
@@ -306,13 +512,6 @@ object VirtualDisplayCollector {
         }
 
         val pkgFlag = if (!preferredPkg.isNullOrBlank()) "-p $preferredPkg " else ""
-        val links = AppLauncher.buildShopDeepLinks(
-            platform = platform,
-            shopId = shopId,
-            deepLink = deepLink,
-            venderId = venderId,
-            shopUrl = shopUrl
-        )
         for (link in links) {
             val safeLink = link.replace("'", "'\\''")
             val res = PrivilegedShell.runWithBackend(
@@ -324,7 +523,7 @@ object VirtualDisplayCollector {
                 !res.output.contains("Error:", ignoreCase = true) &&
                 !res.output.contains("unable to resolve", ignoreCase = true)
             ) {
-                Log.i(TAG, "Launched $platform deepLink on headless display=$displayId (pkg=$preferredPkg)")
+                Log.i(TAG, "Launched $platform link on headless display=$displayId (pkg=$preferredPkg)")
                 return true
             }
         }

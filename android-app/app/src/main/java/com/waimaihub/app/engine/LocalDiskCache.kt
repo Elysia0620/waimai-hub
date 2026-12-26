@@ -15,10 +15,12 @@ import java.security.MessageDigest
  * 杀 App 重开或短时间复查同一家店/同一关键词时直接秒读磁盘缓存，零网络请求，彻底避免重复刷接口触发风控。
  */
 class LocalDiskCache(context: Context) {
-    private val cacheDir = File(context.applicationContext.cacheDir, "waimai_disk_cache_v2").apply {
+    private val cacheDir = File(context.applicationContext.cacheDir, "waimai_disk_cache_v3").apply {
         runCatching {
-            val legacy = File(context.applicationContext.cacheDir, "waimai_disk_cache_v1")
-            if (legacy.exists()) legacy.deleteRecursively()
+            listOf("waimai_disk_cache_v1", "waimai_disk_cache_v2").forEach { old ->
+                val legacy = File(context.applicationContext.cacheDir, old)
+                if (legacy.exists()) legacy.deleteRecursively()
+            }
         }
         if (!exists()) mkdirs()
     }

@@ -2,6 +2,7 @@ package com.waimaihub.app.engine
 
 import android.util.Log
 import com.waimaihub.app.companion.OfficialAppCompanionStore
+import com.waimaihub.app.deeplink.AppLauncher
 import com.waimaihub.app.model.*
 import com.waimaihub.app.privileged.ChannelCapabilityManager
 import com.waimaihub.app.privileged.ChannelPreferenceStore
@@ -174,16 +175,16 @@ class LocalWebViewEngine(
         val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps) ?: return false to emptyList()
         val isLsp = caps.effectiveTier == ChannelTier.TIER4_LSPOSED
 
-        // 0. 若伴侣 / LSPosed 仓库内已有该门店最新收录（>=5 道），零延迟直接复用
+        // 0. 若伴侣 / LSPosed 仓库内已有该门店最新收录（>=10 道），零延迟直接复用
         val existingSnap = OfficialAppCompanionStore.findMatchingShop(platform, shopName)
-        if (existingSnap != null && existingSnap.dishes.size >= 5) {
+        if (existingSnap != null && existingSnap.dishes.size >= 10) {
             val note = "${platformCn(platform)}命中 LSPosed/官方伴侣缓存（${existingSnap.dishes.size} 项，0风控）"
             pNotes.add(note)
             return true to existingSnap.dishes
         }
 
-        // 仅当用户在通道中心显式开启「进店自动无头虚拟屏」时才自动拉起后台虚拟屏（默认关闭，防魔改 ROM 电源管理假死）
-        if (!ChannelPreferenceStore.isAutoVdOnMenuEnabled(pool.appContext)) {
+        // 全链路虚拟屏优先开启且通过 ROM 安全自检时，自动拉起后台无头虚拟屏（Tier 0 或关闭/自检失败则回落 WebView 兜底）
+        if (!caps.isFullVirtualDisplayActive || !AppLauncher.isOfficialAppInstalled(pool.appContext, platform)) {
             return false to emptyList()
         }
 
@@ -237,12 +238,45 @@ class LocalWebViewEngine(
         return System.currentTimeMillis() < until
     }
 
+    fun isVirtualDisplayPrimaryForPlatform(platform: String): Boolean {
+        val caps = ChannelCapabilityManager.capabilities.value
+        val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps) ?: return false
+        return caps.isFullVirtualDisplayActive && AppLauncher.isOfficialAppInstalled(pool.appContext, platform)
+    }
+
     /**
-     * 快速查询三平台账号与验证健康状态，驱动首页状态灯。
+     * 通过后台无头虚拟屏直采官方 App 搜索门店列表（免 H5 登录、0 滑块）；
+     * 若虚拟屏暂未返回结果，外层可无缝按需回落至低频隐身 WebView 兜底。
+     */
+    private suspend fun trySearchPlatformViaVirtualDisplay(
+        platform: String,
+        keyword: String
+    ): Pair<Boolean, List<PlatformShopCandidate>> {
+        val caps = ChannelCapabilityManager.capabilities.value
+        val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps) ?: return false to emptyList()
+        if (!caps.isFullVirtualDisplayActive || !AppLauncher.isOfficialAppInstalled(pool.appContext, platform)) {
+            return false to emptyList()
+        }
+        val isLsp = caps.effectiveTier == ChannelTier.TIER4_LSPOSED
+        val res = VirtualDisplayCollector.searchPlatformInBackground(
+            context = pool.appContext,
+            backend = backend,
+            platform = platform,
+            keyword = keyword,
+            lsposedActive = isLsp
+        )
+        return true to res.candidates
+    }
+
+    /**
+     * 快速查询三平台账号与验证健康状态，驱动首页状态灯：
+     * - 具备虚拟屏权限且已安装官方 App 时，直接显示「官方免登」，无需用户在 WaimaiHub 重复登录 H5；
+     * - 无虚拟屏权限（Tier 0）或关闭虚拟屏时，保留原有 WebView 登录/验证状态检测。
      */
     fun getPlatformAuthStates(): Map<String, PlatformAuthState> {
         return listOf("meituan", "eleme", "jd").associateWith { p ->
             when {
+                isVirtualDisplayPrimaryForPlatform(p) -> PlatformAuthState.VIRTUAL_DISPLAY_READY
                 isInRiskCooldown(p) -> PlatformAuthState.COOLDOWN
                 !pool.getPendingVerifyUrl(p).isNullOrBlank() -> PlatformAuthState.NEED_VERIFY
                 !pool.hasLoginCookie(p) -> PlatformAuthState.NEED_LOGIN
@@ -382,7 +416,15 @@ class LocalWebViewEngine(
                         }
                         return@async
                     }
-                    runCatching { searchMeituan(kw) }
+                    runCatching {
+                        val (usedVd, vdShops) = trySearchPlatformViaVirtualDisplay("meituan", kw)
+                        when {
+                            usedVd && vdShops.isNotEmpty() -> vdShops to null
+                            usedVd && !pool.hasLoginCookie("meituan") ->
+                                emptyList<PlatformShopCandidate>() to "美团虚拟屏暂未截获门店，请确认美团 App 已登录且定位开启（或关闭虚拟屏走 WebView）"
+                            else -> searchMeituan(kw)
+                        }
+                    }
                         .onSuccess { (rawList, hint) ->
                             val cmp = companionCandidates["meituan"].orEmpty()
                             val list = if (rawList.isNotEmpty()) rawList else cmp
@@ -434,7 +476,15 @@ class LocalWebViewEngine(
                         return@async
                     }
                     delay(150L)
-                    runCatching { searchEleme(kw, location) }
+                    runCatching {
+                        val (usedVd, vdShops) = trySearchPlatformViaVirtualDisplay("eleme", kw)
+                        when {
+                            usedVd && vdShops.isNotEmpty() -> vdShops to null
+                            usedVd && !pool.hasLoginCookie("eleme") ->
+                                emptyList<PlatformShopCandidate>() to "饿了么虚拟屏暂未截获门店，请确认饿了么 App 已登录且定位开启（或关闭虚拟屏走 WebView）"
+                            else -> searchEleme(kw, location)
+                        }
+                    }
                         .onSuccess { (rawList, hint) ->
                             val cmp = companionCandidates["eleme"].orEmpty()
                             val list = if (rawList.isNotEmpty()) rawList else cmp
@@ -486,7 +536,15 @@ class LocalWebViewEngine(
                         return@async
                     }
                     delay(300L)
-                    runCatching { searchJd(kw) }
+                    runCatching {
+                        val (usedVd, vdShops) = trySearchPlatformViaVirtualDisplay("jd", kw)
+                        when {
+                            usedVd && vdShops.isNotEmpty() -> vdShops to null
+                            usedVd && !pool.hasLoginCookie("jd") ->
+                                emptyList<PlatformShopCandidate>() to "京东虚拟屏暂未截获门店，请确认京东 App 已登录并允许 LSPosed 作用域（或关闭虚拟屏走 WebView）"
+                            else -> searchJd(kw)
+                        }
+                    }
                         .onSuccess { (rawList, hint) ->
                             val cmp = companionCandidates["jd"].orEmpty()
                             val list = if (rawList.isNotEmpty()) rawList else cmp

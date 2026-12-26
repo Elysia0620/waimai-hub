@@ -242,6 +242,13 @@ fun PlatformAuthBar(
                 )
             } else {
                 when (state) {
+                    PlatformAuthState.VIRTUAL_DISPLAY_READY -> Quintuple(
+                        WaimaiColors.DealGreen,
+                        "官方免登",
+                        WaimaiColors.DealGreenDark,
+                        WaimaiColors.DealGreenSoft,
+                        WaimaiColors.DealGreenBorder
+                    )
                     PlatformAuthState.LOGGED_IN -> Quintuple(
                         WaimaiColors.DealGreen,
                         "已登录",

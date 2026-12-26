@@ -206,6 +206,7 @@ data class AiAlignConfig(
 }
 
 enum class PlatformAuthState {
+    VIRTUAL_DISPLAY_READY,
     LOGGED_IN,
     NEED_LOGIN,
     NEED_VERIFY,

@@ -33,7 +33,7 @@ object HeadlessDisplayDaemon {
         val width = args.getOrNull(0)?.toIntOrNull()?.coerceIn(720, 1440) ?: 1080
         val height = args.getOrNull(1)?.toIntOrNull()?.coerceIn(1280, 3200) ?: 2340
         val dpi = args.getOrNull(2)?.toIntOrNull()?.coerceIn(240, 600) ?: 420
-        val maxLifeSec = args.getOrNull(3)?.toLongOrNull()?.coerceIn(3L, 25L) ?: 18L
+        val maxLifeSec = args.getOrNull(3)?.toLongOrNull()?.coerceIn(2L, 45L) ?: 20L
 
         // 硬性看门狗守护线程：无论 Binder 线程是否残留，超时必强制释放退出，绝不卡死任何 ROM 的电源/显示管理
         var vdRef: VirtualDisplay? = null
@@ -96,10 +96,12 @@ object HeadlessDisplayDaemon {
         dpi: Int,
         surface: Surface
     ): VirtualDisplay? {
-        // 严禁使用 OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED（在 RedMagicOS/部分 Android 17 ROM 上会与主屏电源控制器冲突导致假死）
+        // 1. 必须带 DESTROY_CONTENT_ON_REMOVAL：销毁虚拟屏时原地销毁副屏任务，彻底杜绝任务回迁顶到主屏 Display 0！
+        // 2. 严禁使用 OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED（在 RedMagicOS/部分 Android 17 ROM 上会与主屏电源控制器冲突导致假死）
         val safeFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
             VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
             VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+            VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
             VIRTUAL_DISPLAY_FLAG_TRUSTED
 
         val created = tryCreateViaDisplayManagerGlobal(width, height, dpi, surface, safeFlags)

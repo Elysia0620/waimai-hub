@@ -728,6 +728,7 @@ private fun WaimaiHubAppRoot(
     LaunchedEffect(resumeTick, companionSnapshots) {
         val refreshedCaps = ChannelCapabilityManager.refresh(activity)
         companionEnabled = refreshedCaps.companionEnabled || WaimaiCompanionService.isServiceEnabled(activity)
+        authStates = localEngine.getPlatformAuthStates()
         val curShop = selectedShop
         if (curShop != null && companionSnapshots.isNotEmpty()) {
             val merged = runCatching { localEngine.mergeCompanionIntoCurrentMenu(curShop) }.getOrNull()
@@ -827,7 +828,13 @@ private fun WaimaiHubAppRoot(
                     onOpenChannelCenter = { showChannelCenter = true },
                     onOpenAiSettings = { showAiSettings = true },
                     onOpenEngineSettings = { showEngineSettings = true },
-                    onOpenPlatform = { openPlatformOverlay(it) },
+                    onOpenPlatform = { p ->
+                        if (authStates[p] == PlatformAuthState.VIRTUAL_DISPLAY_READY) {
+                            showChannelCenter = true
+                        } else {
+                            openPlatformOverlay(p)
+                        }
+                    },
                     onTogglePlatform = { togglePlatform(it) },
                     onEnableCompanionRoot = { enableCompanionViaRoot() },
                     onOpenCompanionSettings = { WaimaiCompanionService.openAccessibilitySettings(activity) },
@@ -1115,7 +1122,10 @@ private fun WaimaiHubAppRoot(
                 caps = channelCaps,
                 onSelectMode = { mode ->
                     ChannelPreferenceStore.setSelectedMode(activity, mode)
-                    scope.launch { ChannelCapabilityManager.refresh(activity) }
+                    scope.launch {
+                        ChannelCapabilityManager.refresh(activity)
+                        authStates = localEngine.getPlatformAuthStates()
+                    }
                 },
                 onToggleBootRecover = { enabled ->
                     ChannelPreferenceStore.setBootAutoRecoverEnabled(activity, enabled)
@@ -1124,6 +1134,7 @@ private fun WaimaiHubAppRoot(
                 onRefreshCaps = {
                     scope.launch {
                         ChannelCapabilityManager.refresh(activity, forceRootProbe = true)
+                        authStates = localEngine.getPlatformAuthStates()
                         Toast.makeText(activity, "已刷新五档通道状态", Toast.LENGTH_SHORT).show()
                     }
                 },

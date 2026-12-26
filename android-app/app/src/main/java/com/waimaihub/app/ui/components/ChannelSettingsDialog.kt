@@ -39,8 +39,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.waimaihub.app.privileged.ChannelCapabilities
+import com.waimaihub.app.privileged.ChannelCapabilityManager
 import com.waimaihub.app.privileged.ChannelPreferenceStore
 import com.waimaihub.app.privileged.ChannelTier
+import com.waimaihub.app.privileged.VirtualDisplayCollector
 import com.waimaihub.app.privileged.WirelessAdbManager
 import com.waimaihub.app.ui.theme.WaimaiColors
 import kotlinx.coroutines.launch
@@ -318,32 +320,77 @@ fun ChannelCenterDialog(
                     onAction = if (caps.shizukuRunning && !caps.shizukuAuthorized) onRequestShizuku else null
                 )
 
-                // 进店自动后台无头虚拟屏开关（防部分魔改 ROM 显示电源冲突，默认关闭，按需开启）
-                var autoVdOnMenu by remember { mutableStateOf(ChannelPreferenceStore.isAutoVdOnMenuEnabled(context)) }
+                // 全链路无头虚拟屏优先（搜店+进店免 H5 登录；无权限或 ROM 自检失败自动回落 WebView 兜底）
+                var vdPrimary by remember(caps.vdPrimaryEnabled) {
+                    mutableStateOf(ChannelPreferenceStore.isVirtualDisplayPrimaryEnabled(context))
+                }
+                var selfTestBusy by remember { mutableStateOf(false) }
                 Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
                     Column(
                         modifier = Modifier.fillMaxWidth().padding(11.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("进店自动走无头虚拟屏（实验性）", style = MaterialTheme.typography.titleSmall)
+                            Text("全链路虚拟屏优先（免 H5 登录）", style = MaterialTheme.typography.titleSmall)
                             Switch(
-                                checked = autoVdOnMenu,
+                                checked = vdPrimary,
                                 onCheckedChange = {
-                                    autoVdOnMenu = it
-                                    ChannelPreferenceStore.setAutoVdOnMenuEnabled(context, it)
+                                    vdPrimary = it
+                                    ChannelPreferenceStore.setVirtualDisplayPrimaryEnabled(context, it)
+                                    onRefreshCaps()
                                 }
                             )
                         }
+                        val testBadge = when (caps.vdSelfTestStatus) {
+                            ChannelCapabilities.VD_TEST_PASSED -> "ROM 虚拟屏自检：已通过（主屏安全隔离）"
+                            ChannelCapabilities.VD_TEST_FAILED -> "ROM 虚拟屏自检：暂不兼容，已自动回落 WebView 兜底"
+                            else -> if (caps.canRunVirtualDisplay) "ROM 虚拟屏自检：待检测" else "无虚拟屏权限，当前使用 WebView 兜底"
+                        }
                         Text(
-                            text = "默认关闭以兼容红魔等深度定制 ROM（平时优先复用 LSPosed 直读与低频隐身 H5，遇风控再点「官方App抄价」）。",
+                            text = "开启后（Tier 1~4）：搜店与进店优先在不可见虚拟屏直采已登录的官方 App（退出原地销毁绝不抢前台），彻底免 WaimaiHub 外部 H5 登录；无权限或异常自动回落 WebView。",
                             style = MaterialTheme.typography.bodySmall,
                             color = WaimaiColors.TextSecondary
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = testBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when (caps.vdSelfTestStatus) {
+                                    ChannelCapabilities.VD_TEST_PASSED -> WaimaiColors.DealGreenDark
+                                    ChannelCapabilities.VD_TEST_FAILED -> WaimaiColors.WarnAmber
+                                    else -> WaimaiColors.TextTertiary
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (caps.canRunVirtualDisplay) {
+                                OutlinedButton(
+                                    enabled = !selfTestBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            selfTestBusy = true
+                                            val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps)
+                                            if (backend != null) {
+                                                VirtualDisplayCollector.runSafetySelfTest(context, backend)
+                                            }
+                                            selfTestBusy = false
+                                            onRefreshCaps()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(if (selfTestBusy) "自检中..." else "重跑自检", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                     }
                 }
 

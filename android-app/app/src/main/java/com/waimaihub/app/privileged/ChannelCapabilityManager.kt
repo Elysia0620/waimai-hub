@@ -72,6 +72,12 @@ object ChannelCapabilityManager {
 
             val selectedMode = ChannelPreferenceStore.getSelectedMode(appCtx)
             val bootRecover = ChannelPreferenceStore.isBootAutoRecoverEnabled(appCtx)
+            val vdPrimary = ChannelPreferenceStore.isVirtualDisplayPrimaryEnabled(appCtx)
+            var vdTestStatus = ChannelPreferenceStore.getVdSelfTestStatus(appCtx)
+            if (bootstrapBackend != null && vdPrimary && vdTestStatus == ChannelCapabilities.VD_TEST_UNKNOWN) {
+                val passed = VirtualDisplayCollector.runSafetySelfTest(appCtx, bootstrapBackend)
+                vdTestStatus = if (passed) ChannelCapabilities.VD_TEST_PASSED else ChannelCapabilities.VD_TEST_FAILED
+            }
 
             val draft = ChannelCapabilities(
                 hasRoot = hasRoot,
@@ -87,7 +93,9 @@ object ChannelCapabilityManager {
                 companionEnabled = companionEnabled,
                 writeSecureSettingsGranted = wssGranted,
                 selectedMode = selectedMode,
-                bootAutoRecover = bootRecover
+                bootAutoRecover = bootRecover,
+                vdSelfTestStatus = vdTestStatus,
+                vdPrimaryEnabled = vdPrimary
             )
             val effective = resolveEffectiveTier(draft)
             val finalCaps = draft.copy(effectiveTier = effective)

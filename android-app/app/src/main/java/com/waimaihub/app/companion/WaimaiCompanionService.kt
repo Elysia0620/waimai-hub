@@ -13,6 +13,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.waimaihub.app.engine.PlatformParsers
 import com.waimaihub.app.model.PlatformDish
+import com.waimaihub.app.model.PlatformShopCandidate
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -50,6 +51,19 @@ class WaimaiCompanionService : AccessibilityService() {
                 if (hit) return true
             }
             return false
+        }
+
+        /**
+         * 供 Tier 3/2/1（无 LSPosed 的纯虚拟屏模式）主动扫描后台虚拟屏中的官方 App 搜索结果列表。
+         */
+        fun triggerSearchScan(platform: String, keyword: String): List<PlatformShopCandidate> {
+            val svc = activeInstance ?: return emptyList()
+            val pkgs = PLATFORM_TO_PACKAGES[platform] ?: return emptyList()
+            for (pkg in pkgs) {
+                val list = svc.scanSearchPageNow(pkg, platform, keyword)
+                if (list.isNotEmpty()) return list
+            }
+            return emptyList()
         }
 
         private val PACKAGE_TO_PLATFORM = mapOf(
@@ -161,6 +175,109 @@ class WaimaiCompanionService : AccessibilityService() {
             parseAndRecord(pkg, platform, nodes, screenWidth, screenHeight)
             true
         }.getOrDefault(false)
+    }
+
+    internal fun scanSearchPageNow(pkg: String, platform: String, keyword: String): List<PlatformShopCandidate> {
+        val (root, winWidth, winHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return emptyList()
+        val screenHeight = winHeight.coerceAtLeast(1200)
+        val nodes = ArrayList<TextNode>(220)
+        try {
+            collectVisibleTexts(root, 0, nodes)
+        } catch (t: Throwable) {
+            Log.w(TAG, "scanSearchPageNow collectVisibleTexts error: ${t.message}")
+            return emptyList()
+        } finally {
+            runCatching { root.recycle() }
+        }
+        if (nodes.size < 4) return emptyList()
+
+        val kwClean = keyword.trim()
+        val kwNorm = PlatformParsers.normalizeShopKey(kwClean)
+        val bodyTop = (screenHeight * 0.12f).toInt()
+        val bodyBottom = (screenHeight * 0.94f).toInt()
+        val bodyNodes = nodes.filter { it.bounds.top in bodyTop..bodyBottom }
+        val anchorNodes = bodyNodes.filter { n ->
+            n.text.contains("起送") || n.text.contains("配送") || n.text.contains("月售")
+        }
+        val found = LinkedHashMap<String, PlatformShopCandidate>()
+        for (anchor in anchorNodes) {
+            val titleCand = bodyNodes.filter { cand ->
+                cand !== anchor &&
+                    cand.bounds.bottom <= anchor.bounds.top + 24 &&
+                    anchor.bounds.top - cand.bounds.top <= 240 &&
+                    cand.text.length in 2..32 &&
+                    !PRICE_RE.matches(cand.text) &&
+                    !INLINE_PRICE_RE.containsMatchIn(cand.text) &&
+                    !SALES_OR_NOISE_RE.matches(cand.text) &&
+                    !cand.text.contains("起送") &&
+                    !cand.text.contains("配送") &&
+                    !cand.text.contains("月售") &&
+                    !cand.text.all { it.isDigit() || it == '.' }
+            }.sortedWith(
+                compareByDescending<TextNode> { cand ->
+                    var score = 0
+                    if (kwClean.isNotBlank() && cand.text.contains(kwClean, ignoreCase = true)) score += 60
+                    val cn = PlatformParsers.normalizeShopKey(cand.text)
+                    if (kwNorm.isNotBlank() && cn.contains(kwNorm)) score += 40
+                    if (cand.text.contains("(") || cand.text.contains("（") || cand.text.contains("店")) score += 20
+                    score
+                }.thenBy { anchor.bounds.top - it.bounds.top }
+            ).firstOrNull() ?: continue
+
+            val shopName = titleCand.text.trim()
+            val normKey = PlatformParsers.normalizeShopKey(shopName).ifBlank { shopName.lowercase() }
+            if (found.containsKey(normKey)) continue
+
+            // 收集同一张卡片（anchor 附近上下 140px）内的起送/配送/距离/满减信息
+            val cardNodes = bodyNodes.filter { n ->
+                n.bounds.top >= titleCand.bounds.top - 10 && n.bounds.bottom <= anchor.bounds.bottom + 150
+            }
+            var minOrder = 0.0
+            var delivFee = 0.0
+            var distMeters: Double? = null
+            val promos = mutableListOf<String>()
+            for (cn in cardNodes) {
+                val t = cn.text
+                if (minOrder == 0.0) {
+                    MIN_ORDER_RE.find(t)?.let { m ->
+                        val v = (m.groupValues[1].ifBlank { m.groupValues[2] }).toDoubleOrNull()
+                        if (v != null && v in 1.0..200.0) minOrder = v
+                    }
+                }
+                if (delivFee == 0.0 && !t.contains("免配送") && !t.contains("0元配送")) {
+                    DELIVERY_RE.find(t)?.let { m ->
+                        val v = m.groupValues[1].toDoubleOrNull()
+                        if (v != null && v in 0.0..50.0) delivFee = v
+                    }
+                }
+                if (distMeters == null) {
+                    distMeters = PlatformParsers.parseDistanceMeters(t)
+                }
+                if (t.length <= 18 && (t.contains("满") && t.contains("减") || t.contains("神券") || t.contains("红包"))) {
+                    promos.add(t)
+                }
+            }
+            val joinedP = promos.joinToString(" ")
+            found[normKey] = PlatformShopCandidate(
+                platform = platform,
+                shopId = "cmp_${platform}_${shortHash(normKey)}",
+                shopName = shopName,
+                distanceMeters = distMeters,
+                deliveryTimeText = "虚拟屏采集",
+                minOrderPrice = minOrder,
+                baseDeliveryFee = delivFee,
+                originalDeliveryFee = delivFee,
+                promoTags = (listOf("虚拟屏伴侣") + promos).distinct().take(6),
+                fullReductions = PlatformParsers.parseFullReductionsFromText(joinedP),
+                coupons = PlatformParsers.parseCouponsFromText(joinedP)
+            )
+            if (found.size >= 8) break
+        }
+        val result = found.values.toList()
+        if (result.isNotEmpty()) {
+            OfficialAppCompanionStore.recordSearchCandidates(platform, keyword, result, "accessibility")
+        }
+        return result
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

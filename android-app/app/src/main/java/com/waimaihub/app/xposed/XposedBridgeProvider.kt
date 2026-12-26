@@ -79,13 +79,15 @@ class XposedBridgeProvider : ContentProvider() {
                 val kind = extras?.getString("kind").orEmpty()
                 val payload = extras?.getString("json").orEmpty()
                 val shopHint = extras?.getString("shopName").orEmpty()
+                val urlHint = extras?.getString("url").orEmpty()
                 if (platform.isBlank() || payload.length < 200) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 XposedStatusBridge.recordActivity(appCtx, caller, isDataPacket = true)
+                Log.i(TAG, "Push received [$platform/$kind] len=${payload.length} url=${urlHint.take(90)}")
                 worker.execute {
                     runCatching {
-                        ingestPayload(platform, kind, payload, shopHint)
+                        ingestPayload(platform, kind, payload, shopHint, urlHint)
                     }.onFailure {
                         Log.w(TAG, "ingestPayload($platform/$kind) error: ${it.message}")
                     }
@@ -96,7 +98,8 @@ class XposedBridgeProvider : ContentProvider() {
         }
     }
 
-    private fun ingestPayload(platform: String, kind: String, rawJson: String, shopHint: String) {
+    private fun ingestPayload(platform: String, kind: String, rawJson: String, shopHint: String, urlHint: String = "") {
+        val activeKw = OfficialAppCompanionStore.getActiveSearchKeyword(platform)
         when (platform) {
             "meituan" -> {
                 if (kind == "menu") {
@@ -120,6 +123,10 @@ class XposedBridgeProvider : ContentProvider() {
                     }
                 } else if (kind == "search") {
                     val shops = PlatformParsers.parseMeituanSearch(rawJson)
+                    if (shops.isNotEmpty()) {
+                        OfficialAppCompanionStore.recordSearchCandidates("meituan", activeKw, shops, "lsposed")
+                        Log.i(TAG, "LSPosed ingested Meituan search: ${shops.size} shops (kw=$activeKw)")
+                    }
                     shops.filter { it.previewDishes.isNotEmpty() }.take(5).forEach { s ->
                         OfficialAppCompanionStore.recordObservedPage(
                             platform = "meituan",
@@ -169,6 +176,10 @@ class XposedBridgeProvider : ContentProvider() {
                     }
                 } else if (kind == "search") {
                     val shops = PlatformParsers.parseElemeMtopSearch(rawJson)
+                    if (shops.isNotEmpty()) {
+                        OfficialAppCompanionStore.recordSearchCandidates("eleme", activeKw, shops, "lsposed")
+                        Log.i(TAG, "LSPosed ingested Eleme search: ${shops.size} shops (kw=$activeKw)")
+                    }
                     shops.filter { it.previewDishes.isNotEmpty() }.take(5).forEach { s ->
                         OfficialAppCompanionStore.recordObservedPage(
                             platform = "eleme",
@@ -185,25 +196,45 @@ class XposedBridgeProvider : ContentProvider() {
             }
             "jd" -> {
                 if (kind == "menu") {
-                    val dishes = PlatformParsers.parseJdStoreProdList(rawJson).ifEmpty {
-                        parseGenericNativeJdDishes(rawJson)
-                    }
-                    if (dishes.isNotEmpty()) {
-                        val name = extractJsonShopName(rawJson).ifBlank { shopHint }
-                        OfficialAppCompanionStore.recordObservedPage(
-                            platform = "jd",
-                            detectedShopName = name.ifBlank { null },
-                            minOrderPrice = null,
-                            baseDeliveryFee = null,
-                            promoTags = listOf("LSPosed直读"),
-                            fullReductions = emptyList(),
-                            coupons = emptyList(),
-                            observedDishes = dishes
-                        )
-                        Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
+                    if (urlHint.contains("storeCoupon", ignoreCase = true)) {
+                        val extraCoupons = PlatformParsers.parseJdStoreCoupons(rawJson)
+                        if (extraCoupons.isNotEmpty()) {
+                            OfficialAppCompanionStore.recordObservedPage(
+                                platform = "jd",
+                                detectedShopName = extractJsonShopName(rawJson).ifBlank { shopHint }.ifBlank { null },
+                                minOrderPrice = null,
+                                baseDeliveryFee = null,
+                                promoTags = listOf("LSPosed直读"),
+                                fullReductions = emptyList(),
+                                coupons = extraCoupons,
+                                observedDishes = emptyList()
+                            )
+                        }
+                    } else {
+                        val dishes = PlatformParsers.parseJdStoreProdList(rawJson).ifEmpty {
+                            parseGenericNativeJdDishes(rawJson)
+                        }
+                        if (dishes.isNotEmpty()) {
+                            val name = extractJsonShopName(rawJson).ifBlank { shopHint }
+                            OfficialAppCompanionStore.recordObservedPage(
+                                platform = "jd",
+                                detectedShopName = name.ifBlank { null },
+                                minOrderPrice = null,
+                                baseDeliveryFee = null,
+                                promoTags = listOf("LSPosed直读"),
+                                fullReductions = emptyList(),
+                                coupons = emptyList(),
+                                observedDishes = dishes
+                            )
+                            Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
+                        }
                     }
                 } else if (kind == "search") {
                     val (shops, _) = PlatformParsers.parseJdSearch(rawJson)
+                    if (shops.isNotEmpty()) {
+                        OfficialAppCompanionStore.recordSearchCandidates("jd", activeKw, shops, "lsposed")
+                        Log.i(TAG, "LSPosed ingested JD search: ${shops.size} shops (kw=$activeKw)")
+                    }
                     shops.filter { it.previewDishes.isNotEmpty() }.take(5).forEach { s ->
                         OfficialAppCompanionStore.recordObservedPage(
                             platform = "jd",

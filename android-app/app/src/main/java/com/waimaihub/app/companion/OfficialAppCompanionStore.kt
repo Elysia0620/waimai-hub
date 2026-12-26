@@ -7,9 +7,15 @@ import com.waimaihub.app.model.CouponCandidate
 import com.waimaihub.app.model.FullReductionRule
 import com.waimaihub.app.model.PlatformDish
 import com.waimaihub.app.model.PlatformShopCandidate
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -39,6 +45,14 @@ data class ActiveRelayTarget(
     val startedAt: Long = System.currentTimeMillis()
 )
 
+data class CapturedSearchBatch(
+    val platform: String,
+    val keyword: String,
+    val candidates: List<PlatformShopCandidate>,
+    val source: String = "lsposed",
+    val timestamp: Long = System.currentTimeMillis()
+)
+
 /**
  * 模式 B（官方 App 定向抄价伴侣）本地状态与持久化仓库：
  * 1. 只保存用户亲自在美团 / 饿了么 / 京东官方 App 浏览时采集到的门店和菜品报价（纯本地 cacheDir，不上传任何服务器）；
@@ -53,6 +67,11 @@ object OfficialAppCompanionStore {
 
     private val _activeRelay = MutableStateFlow<ActiveRelayTarget?>(null)
     val activeRelay: StateFlow<ActiveRelayTarget?> = _activeRelay.asStateFlow()
+
+    private val activeSearchKeywords = ConcurrentHashMap<String, String>()
+    private val latestSearchBatches = ConcurrentHashMap<String, CapturedSearchBatch>()
+    private val _searchEvents = MutableSharedFlow<CapturedSearchBatch>(replay = 0, extraBufferCapacity = 32)
+    val searchEvents: SharedFlow<CapturedSearchBatch> = _searchEvents.asSharedFlow()
 
     @Volatile
     private var storageFile: File? = null
@@ -96,6 +115,58 @@ object OfficialAppCompanionStore {
 
     fun clearActiveRelay() {
         _activeRelay.value = null
+    }
+
+    fun setActiveSearch(platform: String, keyword: String) {
+        val clean = keyword.trim()
+        if (clean.isBlank()) activeSearchKeywords.remove(platform)
+        else activeSearchKeywords[platform] = clean
+    }
+
+    fun getActiveSearchKeyword(platform: String): String = activeSearchKeywords[platform].orEmpty()
+
+    fun clearActiveSearch(platform: String) {
+        activeSearchKeywords.remove(platform)
+    }
+
+    fun recordSearchCandidates(
+        platform: String,
+        keyword: String,
+        candidates: List<PlatformShopCandidate>,
+        source: String = "lsposed"
+    ) {
+        if (candidates.isEmpty()) return
+        val resolvedKw = keyword.trim().ifBlank { activeSearchKeywords[platform].orEmpty() }
+        val batch = CapturedSearchBatch(
+            platform = platform,
+            keyword = resolvedKw,
+            candidates = candidates,
+            source = source,
+            timestamp = System.currentTimeMillis()
+        )
+        latestSearchBatches[platform] = batch
+        _searchEvents.tryEmit(batch)
+    }
+
+    fun getSearchCandidatesSince(platform: String, sinceMs: Long): CapturedSearchBatch? {
+        return latestSearchBatches[platform]?.takeIf { it.timestamp >= sinceMs && it.candidates.isNotEmpty() }
+    }
+
+    suspend fun awaitSearchCandidates(
+        platform: String,
+        sinceMs: Long,
+        timeoutMs: Long = 5500L
+    ): CapturedSearchBatch? {
+        getSearchCandidatesSince(platform, sinceMs)?.let { return it }
+        return withTimeoutOrNull(timeoutMs) {
+            searchEvents
+                .filter { it.platform == platform && it.timestamp >= sinceMs && it.candidates.isNotEmpty() }
+                .first()
+        }
+    }
+
+    fun getShopUpdatedAt(platform: String, shopName: String): Long {
+        return findMatchingShop(platform, shopName)?.updatedAt ?: 0L
     }
 
     fun recordObservedPage(

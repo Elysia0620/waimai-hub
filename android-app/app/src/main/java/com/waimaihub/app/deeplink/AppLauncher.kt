@@ -16,6 +16,50 @@ object AppLauncher {
         Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
     }
 
+    fun isOfficialAppInstalled(context: Context, platform: String): Boolean {
+        val pkgs = when (platform) {
+            "meituan" -> listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan")
+            "eleme" -> listOf("me.ele")
+            "jd" -> listOf("com.jingdong.app.mall", "com.jingdong.pdj")
+            else -> emptyList()
+        }
+        return pkgs.any { pkg ->
+            runCatching { context.packageManager.getPackageInfo(pkg, 0); true }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * 构建三平台官方 App 搜店 DeepLink（全部经真机虚拟屏实测验证）：
+     * - 饿了么：eleme://xsearchresult?keyword=...（原生 XSearchActivity，LSPosed 3 秒直出完整门店 + 神券 JSON）
+     * - 京东秒送：openapp.jdmobile://virtual?params={"category":"jump","des":"m","url":"https://hour.jd.com/mscenter/mssearch/result?..."}
+     * - 美团：imeituan://www.meituan.com/web?url=https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=...（复用官方已登录 KNBWebView）
+     */
+    fun buildSearchDeepLinks(platform: String, keyword: String): List<String> = buildList {
+        val kw = keyword.trim()
+        if (kw.isBlank()) return@buildList
+        val enc = java.net.URLEncoder.encode(kw, "UTF-8")
+        when (platform) {
+            "eleme" -> {
+                add("eleme://xsearchresult?keyword=$enc")
+                add("eleme://search?keyword=$enc")
+            }
+            "jd" -> {
+                val searchUrl = "https://hour.jd.com/mscenter/mssearch/result?keyword=$enc&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D"
+                val escapedUrl = searchUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+                val params = java.net.URLEncoder.encode(
+                    """{"category":"jump","des":"m","url":"$escapedUrl"}""",
+                    "UTF-8"
+                )
+                add("openapp.jdmobile://virtual?params=$params")
+            }
+            "meituan" -> {
+                val h5Search = "https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=$enc"
+                add("imeituan://www.meituan.com/web?url=${java.net.URLEncoder.encode(h5Search, "UTF-8")}")
+                add("imeituan://www.meituan.com/foodsearch/result?q=$enc")
+            }
+        }
+    }.distinct()
+
     /**
      * 统一构建各平台官方 App 门店 DeepLink 列表（全部经真机 dumpsys package 实测验证）：
      * - 美团：imeituan://www.meituan.com/takeout/foods（美团主 App TransferActivity 精确匹配）+ meituanwaimai://
