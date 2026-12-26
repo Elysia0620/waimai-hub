@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.ActivityOptions
 import android.app.Application
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -196,11 +197,19 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
 
     private fun isViewOnVirtualDisplay(viewObj: Any?): Boolean {
         val v = viewObj as? View ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { (v.display?.displayId ?: 0) > 0 }.getOrDefault(false)
-        } else {
-            false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val d1 = runCatching { v.display?.displayId ?: 0 }.getOrDefault(0)
+            if (d1 > 0) return true
+            var ctx: Context? = v.context
+            var hops = 0
+            while (ctx != null && hops < 8) {
+                val d = runCatching { ctx.display?.displayId ?: 0 }.getOrDefault(0)
+                if (d > 0) return true
+                ctx = if (ctx is ContextWrapper) ctx.baseContext else null
+                hops++
+            }
         }
+        return false
     }
 
     private fun hookInAppWebViews(platform: String, cl: ClassLoader) {
@@ -339,12 +348,13 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         val ref = WeakReference(target)
 
         // 精准命中 DongCore / Chromium 的 commitReceived(~87ms) -> DOMContentLoaded(~448ms) 窗口，确保在首屏搜索/菜单 XHR 发出前挂载钩子
-        val injectDelays = longArrayOf(60L, 180L, 420L, 900L, 1800L, 3000L)
+        val injectDelays = longArrayOf(0L, 60L, 160L, 360L, 750L, 1500L, 2800L)
         for (delayMs in injectDelays) {
             view.postDelayed({
                 val cur = ref.get() ?: return@postDelayed
                 if (seqCounter.get() != mySeq) return@postDelayed
-                injectSnifferOnce(platform, cur, url, onVirtualDisplay)
+                val vdNow = onVirtualDisplay || isViewOnVirtualDisplay(cur) || url.contains("_wmlat=")
+                injectSnifferOnce(platform, cur, url, vdNow)
             }, delayMs)
         }
 
@@ -448,11 +458,12 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     }
 
     private fun buildWebSnifferJs(platform: String, onVirtualDisplay: Boolean, pageUrl: String): String {
-        val autoStepJd = platform == "jd" && onVirtualDisplay && pageUrl.contains("msstore", ignoreCase = true)
-        val geo = if (onVirtualDisplay) parseHashGeo(pageUrl) else null
+        val fromWmVd = onVirtualDisplay || pageUrl.contains("_wmlat=")
+        val autoStepJd = platform == "jd" && fromWmVd && pageUrl.contains("msstore", ignoreCase = true)
+        val geo = if (fromWmVd) parseHashGeo(pageUrl) else null
         val wmLat = geo?.first ?: 0.0
         val wmLng = geo?.second ?: 0.0
-        val enableGeoSync = onVirtualDisplay && wmLat != 0.0 && wmLng != 0.0
+        val enableGeoSync = fromWmVd && wmLat != 0.0 && wmLng != 0.0
         val userInBeijing = wmLat in 39.4..40.6 && wmLng in 115.7..117.2
         return """
             (function(){
@@ -545,34 +556,42 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 };
                 if(!window.__WM_XP_NET__){
                   Object.defineProperty(window,'__WM_XP_NET__',{value:true,enumerable:false,configurable:true});
-                  if(window.fetch){
-                    var of=window.fetch;
-                    window.fetch=function(input,init){
-                      var ru=typeof input==='string'?input:(input&&input.url)||'';
-                      var bRaw=init&&init.body;
-                      var u=enrich(ru,bRaw);
-                      if(/search_lbsChannelSearch/i.test(u)&&typeof bRaw==='string'){
-                        sendCap('__DIAG__:'+u,JSON.stringify({req:bRaw.slice(0,360)}));
-                      }
-                      return of.apply(this,arguments).then(function(res){
-                        if(matchUrl(u)){res.clone().text().then(function(txt){sendCap(u,txt);}).catch(function(){});}
-                        return res;
-                      });
+                    var bodyPreview=function(b){
+                      try{
+                        if(!b)return '';
+                        if(typeof b==='string')return b.slice(0,380);
+                        if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams)return b.toString().slice(0,380);
+                      }catch(e){}
+                      return '';
                     };
-                  }
-                  var X=window.XMLHttpRequest;
-                  if(X&&X.prototype){
-                    var oo=X.prototype.open,os=X.prototype.send;
-                    X.prototype.open=function(m,u){this.__wmxu=u;return oo.apply(this,arguments);};
-                    X.prototype.send=function(body){
-                      var u=enrich(this.__wmxu,body);
-                      if(/search_lbsChannelSearch/i.test(u)&&typeof body==='string'){
-                        sendCap('__DIAG__:'+u,JSON.stringify({req:body.slice(0,360)}));
-                      }
-                      this.addEventListener('load',function(){try{if(matchUrl(u))sendCap(u,this.responseText||'');}catch(e){}});
-                      return os.apply(this,arguments);
-                    };
-                  }
+                    if(window.fetch){
+                      var of=window.fetch;
+                      window.fetch=function(input,init){
+                        var ru=typeof input==='string'?input:(input&&input.url)||'';
+                        var bRaw=init&&init.body;
+                        var u=enrich(ru,bRaw);
+                        if(/search_lbsChannelSearch/i.test(u)){
+                          sendCap('__DIAG__:'+u,JSON.stringify({via:'fetch',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(bRaw)}));
+                        }
+                        return of.apply(this,arguments).then(function(res){
+                          if(matchUrl(u)){res.clone().text().then(function(txt){sendCap(u,txt);}).catch(function(){});}
+                          return res;
+                        });
+                      };
+                    }
+                    var X=window.XMLHttpRequest;
+                    if(X&&X.prototype){
+                      var oo=X.prototype.open,os=X.prototype.send;
+                      X.prototype.open=function(m,u){this.__wmxu=u;return oo.apply(this,arguments);};
+                      X.prototype.send=function(body){
+                        var u=enrich(this.__wmxu,body);
+                        if(/search_lbsChannelSearch/i.test(u)){
+                          sendCap('__DIAG__:'+u,JSON.stringify({via:'xhr',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(body)}));
+                        }
+                        this.addEventListener('load',function(){try{if(matchUrl(u))sendCap(u,this.responseText||'');}catch(e){}});
+                        return os.apply(this,arguments);
+                      };
+                    }
                 }
                 if(${if (autoStepJd) "true" else "false"} && !window.__WM_XP_JD_STEPPER__){
                   Object.defineProperty(window,'__WM_XP_JD_STEPPER__',{value:true,enumerable:false,configurable:true});
