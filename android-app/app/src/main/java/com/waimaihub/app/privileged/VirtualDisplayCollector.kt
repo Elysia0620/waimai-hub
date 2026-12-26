@@ -91,7 +91,7 @@ object VirtualDisplayCollector {
             OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId)
 
             try {
-                val launched = launchTargetOnDisplay(backend, displayId, platform, shopId, deepLink)
+                val launched = launchTargetOnDisplay(appCtx, backend, displayId, platform, shopId, deepLink)
                 if (!launched) {
                     return@withContext VirtualDisplayCollectResult(
                         success = false,
@@ -101,6 +101,16 @@ object VirtualDisplayCollector {
                         dishCount = 0,
                         snapshot = null,
                         message = "未能拉起官方客户端，请确认已安装对应外卖 App"
+                    )
+                }
+
+                // 防止部分 OEM ROM 将目标任务抢到主屏 display=0：强制把 WaimaiHub 稳留在主屏
+                if (useVirtual) {
+                    delay(250L)
+                    PrivilegedShell.runWithBackend(
+                        backend,
+                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
+                        timeoutMs = 3000L
                     )
                 }
 
@@ -203,41 +213,39 @@ object VirtualDisplayCollector {
     }
 
     private fun launchTargetOnDisplay(
+        context: Context,
         backend: ShellBackend,
         displayId: Int,
         platform: String,
         shopId: String?,
         deepLink: String?
     ): Boolean {
+        val preferredPkg = when (platform) {
+            "meituan" -> listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan")
+            "eleme" -> listOf("me.ele")
+            "jd" -> listOf("com.jingdong.app.mall", "com.jingdong.pdj")
+            else -> emptyList()
+        }.firstOrNull { pkg ->
+            runCatching { context.packageManager.getPackageInfo(pkg, 0); true }.getOrDefault(false)
+        }
+
+        val pkgFlag = if (!preferredPkg.isNullOrBlank()) "-p $preferredPkg " else ""
         val links = AppLauncher.buildShopDeepLinks(platform, shopId, deepLink)
         for (link in links) {
             val safeLink = link.replace("'", "'\\''")
+            // 使用 --display + --windowingMode 1 + NEW_TASK|MULTIPLE_TASK(0x18000000)，绝不复用主屏任务、绝不使用 monkey 抢前台
             val res = PrivilegedShell.runWithBackend(
                 backend,
-                "am start --display $displayId -f 0x10008000 -a android.intent.action.VIEW -d '$safeLink'",
+                "am start --display $displayId --windowingMode 1 -f 0x18000000 $pkgFlag-a android.intent.action.VIEW -d '$safeLink'",
                 timeoutMs = 5000L
             )
             if (res.isSuccess &&
                 !res.output.contains("Error:", ignoreCase = true) &&
                 !res.output.contains("unable to resolve", ignoreCase = true)
             ) {
-                Log.i(TAG, "Launched $platform deepLink on display=$displayId")
+                Log.i(TAG, "Launched $platform deepLink on display=$displayId (pkg=$preferredPkg)")
                 return true
             }
-        }
-        val pkgs = when (platform) {
-            "meituan" -> listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan")
-            "eleme" -> listOf("me.ele", "com.taobao.taobao")
-            "jd" -> listOf("com.jingdong.app.mall", "com.jingdong.pdj")
-            else -> emptyList()
-        }
-        for (pkg in pkgs) {
-            val res = PrivilegedShell.runWithBackend(
-                backend,
-                "monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || am start --display $displayId -a android.intent.action.MAIN -c android.intent.category.LAUNCHER $pkg",
-                timeoutMs = 5000L
-            )
-            if (res.isSuccess) return true
         }
         return false
     }

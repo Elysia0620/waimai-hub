@@ -116,6 +116,6 @@ object ChannelPreferenceStore {
 
     fun isVdFallbackMainEnabled(context: Context): Boolean {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getBoolean(KEY_VD_FALLBACK_MAIN, true)
+            .getBoolean(KEY_VD_FALLBACK_MAIN, false)
     }
 }

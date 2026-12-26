@@ -119,7 +119,7 @@ class DeepSeekAligner(context: Context) {
 用户搜索「$keyword」，三个平台分别返回了附近门店列表。
 规则：
 1. 把同一品牌、同一物理分店归入同一组（注意三平台写法差异：如「肯德基宅急送（静安寺店）」「KFC肯德基(南京西路店)」「肯德基（上海静安餐厅）」等，结合品牌、商圈/路名和距离 distM 判断）。
-2. 只有同一品牌且确实属于同一物理门店/同一商圈（通常距离差 <= 650 米，或分店名指向同一路名/商场）才归入同一组；如果两家分店路名明显不同且距离相差超过 800 米，请拆成各自独立门店，不要强行硬凑！
+2. 只有同一品牌且确实属于同一物理门店/同一商圈（通常距离差 <= 1500 米，因为不同平台存在直线距离与骑行距离差异，优先结合分店名/商圈/路名判断）才归入同一组；如果两家分店路名明显不同且距离相差超过 1800 米，请拆成各自独立门店，不要强行硬凑！
 3. 严禁把不同品牌（如肯德基与华莱士）归入同一组！
 4. 每组内同一平台最多只放 1 个 id；所有未合并的单店不必输出，系统会自动保留。
 5. 只输出 JSON：{"groups":[{"displayName":"主展示店名","ids":["m1","e2","j1"],"note":"简短说明(可空)"}]}
@@ -158,7 +158,7 @@ class DeepSeekAligner(context: Context) {
                         val distDiff = if (anchorShop.distanceMeters != null && shop.distanceMeters != null) {
                             abs(anchorShop.distanceMeters - shop.distanceMeters)
                         } else null
-                        val farDiffBranch = branchSim < 0.25 && distDiff != null && distDiff > 900.0
+                        val farDiffBranch = branchSim < 0.25 && distDiff != null && distDiff > 1800.0
                         brandOk && !farDiffBranch
                     }
                     for ((id, shop) in validTentative) {

@@ -735,10 +735,14 @@ object PlatformParsers {
         val topCode = root["code"].asStr ?: ""
         val subCode = root["subCode"].asStr ?: ""
         val topMsg = root["msg"].asStr ?: root["tips"].asStr ?: root["echo"].asStr ?: ""
-        if (topCode == "3" || topCode == "202" || topCode == "1003" ||
+        val hasResultPayload = root["result"] != null
+        val explicitLoginFail = topCode == "3" || topCode == "202" || topCode == "1003" ||
             topMsg.contains("未登录") || topMsg.contains("请登录") ||
-            cleaned.contains("not login", ignoreCase = true) || cleaned.contains("needLogin", ignoreCase = true)
-        ) {
+            (!hasResultPayload && (
+                cleaned.contains("not login", ignoreCase = true) ||
+                    Regex(""""needLogin"\s*:\s*(?:true|1|"true"|"1")""", RegexOption.IGNORE_CASE).containsMatchIn(cleaned)
+                ))
+        if (explicitLoginFail) {
             return emptyList<PlatformShopCandidate>() to "京东尚未登录，点「去登录」登录京东账号后即可同步京东价格"
         }
         if (topCode == "601" || topMsg.contains("非常火爆") || topMsg.contains("验证") || topMsg.contains("风控")) {
