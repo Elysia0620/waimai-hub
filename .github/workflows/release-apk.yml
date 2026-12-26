@@ -67,14 +67,14 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build Release APK
+        run: gradle assembleRelease --no-daemon
 
       - name: Prepare release asset
         shell: bash
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
+          APK_SRC="app/build/outputs/apk/release/app-release.apk"
           APK_DST="WaimaiHub-${TAG}.apk"
           cp "$APK_SRC" "$APK_DST"
           sha256sum "$APK_DST" > "SHA256SUMS.txt"

@@ -50,12 +50,12 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build Release APK (signed with consistent keystore)
+        run: gradle assembleRelease --no-daemon
 
-      - name: Upload Debug APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: WaimaiHub-debug-apk
-          path: android-app/app/build/outputs/apk/debug/*.apk
+          name: WaimaiHub-release-apk
+          path: android-app/app/build/outputs/apk/release/*.apk
           if-no-files-found: error

@@ -3,9 +3,13 @@ package com.waimaihub.app.engine
 import android.util.Log
 import com.waimaihub.app.model.*
 import com.waimaihub.app.webview.OffscreenWebViewPool
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import com.waimaihub.app.webview.CapturedApiEvent
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -87,9 +91,23 @@ class LocalWebViewEngine(
         }
     }
 
-    private fun isInRiskCooldown(platform: String): Boolean {
+    fun isInRiskCooldown(platform: String): Boolean {
         val until = platformRiskCooldownUntil[platform] ?: return false
         return System.currentTimeMillis() < until
+    }
+
+    /**
+     * 快速查询三平台账号与验证健康状态，驱动首页状态灯。
+     */
+    fun getPlatformAuthStates(): Map<String, PlatformAuthState> {
+        return listOf("meituan", "eleme", "jd").associateWith { p ->
+            when {
+                isInRiskCooldown(p) -> PlatformAuthState.COOLDOWN
+                !pool.getPendingVerifyUrl(p).isNullOrBlank() -> PlatformAuthState.NEED_VERIFY
+                !pool.hasLoginCookie(p) -> PlatformAuthState.NEED_LOGIN
+                else -> PlatformAuthState.LOGGED_IN
+            }
+        }
     }
 
     private fun markRiskCooldown(platform: String) {
@@ -117,6 +135,18 @@ class LocalWebViewEngine(
     }
 
     override suspend fun searchShops(keyword: String, location: GeoLocation): ShopSearchResponse {
+        return searchShopsStreaming(keyword, location) { _, _ -> }
+    }
+
+    /**
+     * 流式并发搜店：任一平台抓完立刻在 Dispatchers.Default 聚合并回调上屏，
+     * 不再因为某一家慢或 AI 对齐拖慢整体感知速度；采集结束自动休眠后台 WebView 释放 GPU/CPU。
+     */
+    suspend fun searchShopsStreaming(
+        keyword: String,
+        location: GeoLocation,
+        onPartial: (ShopSearchResponse, Map<String, PlatformStageStatus>) -> Unit
+    ): ShopSearchResponse {
         val kw = keyword.trim()
         if (kw.isBlank()) {
             return ShopSearchResponse(elapsedMs = 0, shops = emptyList(), errors = mapOf("all" to "请输入店铺名称"))
@@ -125,71 +155,150 @@ class LocalWebViewEngine(
         val sKey = "${kw.lowercase()}|${"%.3f".format(location.lat)}|${"%.3f".format(location.lng)}"
         val cachedSearch = searchCache[sKey]
         if (cachedSearch != null && (t0 - cachedSearch.timestamp) < searchCacheTtlMs && cachedSearch.response.shops.isNotEmpty()) {
-            return cachedSearch.response.copy(elapsedMs = 1L)
+            val doneStages = listOf("meituan", "eleme", "jd").associateWith { p ->
+                val cnt = cachedSearch.response.platformCandidates[p]?.size ?: 0
+                val hasWarn = cachedSearch.response.platformHints.containsKey(p) || cachedSearch.response.errors.containsKey(p)
+                PlatformStageStatus(p, if (cnt > 0) "${cnt}店" else if (hasWarn) "待处理" else "0店", done = true, isWarning = hasWarn && cnt == 0, count = cnt)
+            }
+            val hit = cachedSearch.response.copy(elapsedMs = 1L)
+            onPartial(hit, doneStages)
+            return hit
         }
         pool.updateLocation(location.lat, location.lng)
 
         val errors = ConcurrentHashMap<String, String>()
         val hints = ConcurrentHashMap<String, String>()
         val byPlatform = ConcurrentHashMap<String, List<PlatformShopCandidate>>()
+        val stages = ConcurrentHashMap<String, PlatformStageStatus>().apply {
+            put("meituan", PlatformStageStatus("meituan", "采集中", done = false))
+            put("eleme", PlatformStageStatus("eleme", "采集中", done = false))
+            put("jd", PlatformStageStatus("jd", "采集中", done = false))
+        }
+        val emitMutex = Mutex()
 
-        coroutineScope {
-            val mtJob = async {
-                runCatching { searchMeituan(kw) }
-                    .onSuccess { (list, hint) ->
-                        byPlatform["meituan"] = list
-                        list.forEach { shopCache[cacheKey("meituan", it.shopId)] = it }
-                        if (!hint.isNullOrBlank()) {
-                            hints["meituan"] = hint
-                        } else if (list.isEmpty()) {
-                            hints["meituan"] = "美团暂未返回门店，可点上方『美团』检查登录或定位"
-                        }
-                    }
-                    .onFailure {
-                        Log.w(tag, "meituan search failed", it)
-                        errors["meituan"] = it.message ?: "美团检索超时"
-                    }
+        suspend fun emitIncremental() {
+            val snapPlatforms = byPlatform.toMap()
+            val snapHints = hints.toMap()
+            val snapErrors = errors.toMap()
+            val snapStages = stages.toMap()
+            val aggregated = withContext(Dispatchers.Default) {
+                PlatformParsers.aggregateShops(snapPlatforms, kw)
             }
-
-            val eleJob = async {
-                delay(180L)
-                runCatching { searchEleme(kw, location) }
-                    .onSuccess { (list, hint) ->
-                        byPlatform["eleme"] = list
-                        list.forEach { shopCache[cacheKey("eleme", it.shopId)] = it }
-                        if (!hint.isNullOrBlank()) {
-                            hints["eleme"] = hint
-                        } else if (list.isEmpty()) {
-                            hints["eleme"] = "饿了么暂未抽出门店，可点上方『饿了么』检查页面"
-                        }
-                    }
-                    .onFailure {
-                        Log.w(tag, "eleme search failed", it)
-                        errors["eleme"] = it.message ?: "饿了么检索超时"
-                    }
+            val partialResp = ShopSearchResponse(
+                elapsedMs = System.currentTimeMillis() - t0,
+                shops = aggregated,
+                errors = snapErrors,
+                platformHints = snapHints,
+                platformCandidates = snapPlatforms
+            )
+            emitMutex.withLock {
+                withContext(Dispatchers.Main) {
+                    onPartial(partialResp, snapStages)
+                }
             }
+        }
 
-            val jdJob = async {
-                delay(360L)
-                runCatching { searchJd(kw) }
-                    .onSuccess { (list, hint) ->
-                        byPlatform["jd"] = list
-                        list.forEach { shopCache[cacheKey("jd", it.shopId)] = it }
-                        if (!hint.isNullOrBlank()) {
-                            hints["jd"] = hint
-                        } else if (list.isEmpty()) {
-                            hints["jd"] = "京东附近未找到该店，可点上方『京东』切换收货地址"
+        withContext(Dispatchers.Main) {
+            onPartial(
+                ShopSearchResponse(elapsedMs = 0L, shops = emptyList()),
+                stages.toMap()
+            )
+        }
+
+        try {
+            coroutineScope {
+                val mtJob = async {
+                    runCatching { searchMeituan(kw) }
+                        .onSuccess { (list, hint) ->
+                            byPlatform["meituan"] = list
+                            list.forEach { shopCache[cacheKey("meituan", it.shopId)] = it }
+                            if (!hint.isNullOrBlank()) {
+                                hints["meituan"] = hint
+                            } else if (list.isEmpty()) {
+                                hints["meituan"] = "美团暂未返回门店，可点上方『美团』检查登录或定位"
+                            }
+                            val warn = !hint.isNullOrBlank() && list.isEmpty()
+                            val lbl = when {
+                                list.isNotEmpty() -> "${list.size}店"
+                                hint?.contains("登录") == true -> "未登录"
+                                hint?.contains("验证") == true || hint?.contains("冷却") == true -> "需验证"
+                                else -> "0店"
+                            }
+                            stages["meituan"] = PlatformStageStatus("meituan", lbl, done = true, isWarning = warn, count = list.size)
                         }
-                    }
-                    .onFailure {
-                        Log.w(tag, "jd search failed", it)
-                        errors["jd"] = it.message ?: "京东检索超时"
-                    }
-            }
+                        .onFailure {
+                            Log.w(tag, "meituan search failed", it)
+                            errors["meituan"] = it.message ?: "美团检索超时"
+                            stages["meituan"] = PlatformStageStatus("meituan", "超时", done = true, isWarning = true)
+                        }
+                    pool.scheduleIdleSleep("meituan", 2600L)
+                    emitIncremental()
+                }
 
-            mtJob.await()
-            eleJob.await()
-            jdJob.await()
+                val eleJob = async {
+                    delay(150L)
+                    runCatching { searchEleme(kw, location) }
+                        .onSuccess { (list, hint) ->
+                            byPlatform["eleme"] = list
+                            list.forEach { shopCache[cacheKey("eleme", it.shopId)] = it }
+                            if (!hint.isNullOrBlank()) {
+                                hints["eleme"] = hint
+                            } else if (list.isEmpty()) {
+                                hints["eleme"] = "饿了么暂未抽出门店，可点上方『饿了么』检查页面"
+                            }
+                            val warn = !hint.isNullOrBlank() && list.isEmpty()
+                            val lbl = when {
+                                list.isNotEmpty() -> "${list.size}店"
+                                hint?.contains("登录") == true -> "未登录"
+                                hint?.contains("验证") == true || hint?.contains("冷却") == true -> "需验证"
+                                else -> "0店"
+                            }
+                            stages["eleme"] = PlatformStageStatus("eleme", lbl, done = true, isWarning = warn, count = list.size)
+                        }
+                        .onFailure {
+                            Log.w(tag, "eleme search failed", it)
+                            errors["eleme"] = it.message ?: "饿了么检索超时"
+                            stages["eleme"] = PlatformStageStatus("eleme", "超时", done = true, isWarning = true)
+                        }
+                    pool.scheduleIdleSleep("eleme", 2600L)
+                    emitIncremental()
+                }
+
+                val jdJob = async {
+                    delay(300L)
+                    runCatching { searchJd(kw) }
+                        .onSuccess { (list, hint) ->
+                            byPlatform["jd"] = list
+                            list.forEach { shopCache[cacheKey("jd", it.shopId)] = it }
+                            if (!hint.isNullOrBlank()) {
+                                hints["jd"] = hint
+                            } else if (list.isEmpty()) {
+                                hints["jd"] = "京东附近未找到该店，可点上方『京东』切换收货地址"
+                            }
+                            val warn = !hint.isNullOrBlank() && list.isEmpty()
+                            val lbl = when {
+                                list.isNotEmpty() -> "${list.size}店"
+                                hint?.contains("登录") == true -> "未登录"
+                                hint?.contains("验证") == true || hint?.contains("冷却") == true -> "需验证"
+                                else -> "0店"
+                            }
+                            stages["jd"] = PlatformStageStatus("jd", lbl, done = true, isWarning = warn, count = list.size)
+                        }
+                        .onFailure {
+                            Log.w(tag, "jd search failed", it)
+                            errors["jd"] = it.message ?: "京东检索超时"
+                            stages["jd"] = PlatformStageStatus("jd", "超时", done = true, isWarning = true)
+                        }
+                    pool.scheduleIdleSleep("jd", 2600L)
+                    emitIncremental()
+                }
+
+                mtJob.await()
+                eleJob.await()
+                jdJob.await()
+            }
+        } finally {
+            pool.scheduleIdleSleepAll(2600L)
         }
 
         val aggregated = aggregateAndOptionallyAiAlignShops(kw, byPlatform)
@@ -207,6 +316,9 @@ class LocalWebViewEngine(
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
         }
+        withContext(Dispatchers.Main) {
+            onPartial(resp, stages.toMap())
+        }
         return resp
     }
 
@@ -214,7 +326,9 @@ class LocalWebViewEngine(
         kw: String,
         byPlatform: Map<String, List<PlatformShopCandidate>>
     ): List<AggregatedShop> {
-        val ruleAggregated = PlatformParsers.aggregateShops(byPlatform, kw)
+        val ruleAggregated = withContext(Dispatchers.Default) {
+            PlatformParsers.aggregateShops(byPlatform, kw)
+        }
         val activePlatCount = byPlatform.values.count { it.isNotEmpty() }
         // 仅在 >=2 平台存在同一品牌尚未归并的分店时才调用 AI 门店对齐（并限制 10s 硬超时），避免无意义拖慢搜店速度
         val unmergedBrandPlats = mutableMapOf<String, MutableSet<String>>()
@@ -330,7 +444,7 @@ class LocalWebViewEngine(
                 markRiskCooldown("meituan")
                 return emptyList<PlatformShopCandidate>() to "美团需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复美团"
             }
-            val fromApi = PlatformParsers.parseMeituanSearch(ev.body)
+            val fromApi = withContext(Dispatchers.Default) { PlatformParsers.parseMeituanSearch(ev.body) }
             if (fromApi.isNotEmpty()) {
                 pool.clearPendingVerifyUrl("meituan")
                 return fromApi to null
@@ -395,7 +509,7 @@ class LocalWebViewEngine(
                 markRiskCooldown("eleme")
                 return emptyList<PlatformShopCandidate>() to "饿了么需要安全滑块验证，点「去验证」完成验证后返回即可单独恢复饿了么"
             }
-            val fromMtop = PlatformParsers.parseElemeMtopSearch(ev.body)
+            val fromMtop = withContext(Dispatchers.Default) { PlatformParsers.parseElemeMtopSearch(ev.body) }
             if (fromMtop.isNotEmpty()) {
                 pool.clearPendingVerifyUrl("eleme")
                 return fromMtop to null
@@ -502,7 +616,7 @@ class LocalWebViewEngine(
         }
 
         val (shops, baseHint) = if (ev != null) {
-            PlatformParsers.parseJdSearch(ev.body)
+            withContext(Dispatchers.Default) { PlatformParsers.parseJdSearch(ev.body) }
         } else {
             emptyList<PlatformShopCandidate>() to null
         }
@@ -574,7 +688,7 @@ class LocalWebViewEngine(
                 notes.add("DeepSeek 调用超时或受限，已自动回退本地同规格对齐")
             }
         }
-        return PlatformParsers.unifyMenus(menusByPlatform)
+        return withContext(Dispatchers.Default) { PlatformParsers.unifyMenus(menusByPlatform) }
     }
 
     override suspend fun fetchMenu(shopIds: Map<String, String>, location: GeoLocation): MenuResponse {
@@ -586,7 +700,8 @@ class LocalWebViewEngine(
         location: GeoLocation,
         forceRefresh: Boolean,
         targetPlatforms: Set<String>? = null,
-        reuseRecentSince: Long = 0L
+        reuseRecentSince: Long = 0L,
+        onPartial: ((MenuResponse, Map<String, PlatformStageStatus>, Boolean) -> Unit)? = null
     ): MenuResponse {
         data class MenuPart(val platform: String, val dishes: List<PlatformDish>, val notes: List<String>, val fromCache: Boolean = false)
 
@@ -599,8 +714,66 @@ class LocalWebViewEngine(
             }
         }
 
-        // 三家平台并发拉取整店菜单（支持仅补拉指定单平台，其余平台秒读本地缓存绝不重复请求防风控）
-        val parts = coroutineScope {
+        val liveMenus = ConcurrentHashMap<String, List<PlatformDish>>()
+        val liveNotes = ConcurrentHashMap<String, List<String>>()
+        val liveStages = ConcurrentHashMap<String, PlatformStageStatus>()
+        val emitMutex = Mutex()
+
+        // 0ms 秒开：先加载已命中缓存或热销预览菜，让界面立刻呈现可滑可点的菜单，不再白屏干等
+        listOf("meituan", "eleme", "jd").forEach { p ->
+            val sid = shopIds[p]
+            if (sid != null) {
+                val cKey = cacheKey(p, sid)
+                val skipFetch = targetPlatforms != null && p !in targetPlatforms
+                val mem = if (!forceRefresh || skipFetch) menuPlatformCache[cKey]?.takeIf { skipFetch || now - it.timestamp < menuCacheTtlMs } else null
+                val cached = shopCache[cKey]
+                when {
+                    mem != null -> {
+                        liveMenus[p] = mem.dishes
+                        liveStages[p] = PlatformStageStatus(p, "${mem.dishes.size}道", done = true, count = mem.dishes.size)
+                    }
+                    skipFetch && !lastMenuByPlatform[p].isNullOrEmpty() -> {
+                        val prev = lastMenuByPlatform[p]!!.toList()
+                        liveMenus[p] = prev
+                        liveStages[p] = PlatformStageStatus(p, "${prev.size}道", done = true, count = prev.size)
+                    }
+                    else -> {
+                        if (cached != null && cached.previewDishes.isNotEmpty()) {
+                            liveMenus[p] = cached.previewDishes
+                        }
+                        liveStages[p] = PlatformStageStatus(p, "拉取中", done = false)
+                    }
+                }
+            }
+        }
+
+        suspend fun emitProgressive(aiStageNote: String? = null, isFinal: Boolean = false) {
+            val cb = onPartial ?: return
+            val menuSnap = liveMenus.mapValues { it.value.toList() }.filterValues { it.isNotEmpty() }
+            val noteSnap = buildList {
+                listOf("meituan", "eleme", "jd").forEach { p -> liveNotes[p]?.let { addAll(it) } }
+                if (!aiStageNote.isNullOrBlank()) add(aiStageNote)
+            }
+            val stageSnap = liveStages.toMap()
+            val unifiedNow = if (menuSnap.isNotEmpty()) {
+                withContext(Dispatchers.Default) { PlatformParsers.unifyMenus(menuSnap) }
+            } else {
+                emptyList()
+            }
+            emitMutex.withLock {
+                withContext(Dispatchers.Main) {
+                    cb(MenuResponse(items = unifiedNow, fromCache = false, notes = noteSnap), stageSnap, isFinal)
+                }
+            }
+        }
+
+        if (onPartial != null) {
+            emitProgressive(isFinal = false)
+        }
+
+        // 三家平台并发拉取整店菜单（每完成一家立刻增量回调上屏，支持仅补拉指定单平台，其余平台秒读本地缓存绝不重复请求防风控）
+        val parts = try {
+            coroutineScope {
             val mtDef = async {
                 val pNotes = mutableListOf<String>()
                 val sid = shopIds["meituan"]
@@ -682,7 +855,9 @@ class LocalWebViewEngine(
                                             mtLoginHit = true
                                         }
                                         if (!mtLoginHit && raw != null) {
-                                            val parsed = runCatching { PlatformParsers.parseMeituanFullMenu(raw) }.getOrNull()
+                                            val parsed = runCatching {
+                                                withContext(Dispatchers.Default) { PlatformParsers.parseMeituanFullMenu(raw) }
+                                            }.getOrNull()
                                             if (parsed != null && parsed.dishes.isNotEmpty()) {
                                                 full = parsed
                                             } else if (!mtRiskHit) {
@@ -729,6 +904,23 @@ class LocalWebViewEngine(
                             }
                         }
                     }
+                    if (mtList.isNotEmpty()) liveMenus["meituan"] = mtList.toList()
+                    liveNotes["meituan"] = pNotes.toList()
+                    val mtWarn = pNotes.any { it.contains("验证") || it.contains("尚未登录") || it.contains("暂未完整") }
+                    liveStages["meituan"] = PlatformStageStatus(
+                        platform = "meituan",
+                        label = when {
+                            pNotes.any { it.contains("尚未登录") } -> "未登录"
+                            pNotes.any { it.contains("滑块验证") } -> "需验证"
+                            mtList.isNotEmpty() -> "${mtList.size}道"
+                            else -> "0道"
+                        },
+                        done = true,
+                        isWarning = mtWarn,
+                        count = mtList.size
+                    )
+                    pool.scheduleIdleSleep("meituan", 2600L)
+                    if (!hitCache) emitProgressive(isFinal = false)
                 }
                 MenuPart("meituan", mtList, pNotes, hitCache)
             }
@@ -779,7 +971,11 @@ class LocalWebViewEngine(
                             if (eleRiskBody && ev != null) {
                                 extractVerifyUrlFromBody("eleme", ev.body)?.let { pool.setPendingVerifyUrl("eleme", it) }
                             }
-                            val parsed = if (eleRiskBody) null else ev?.let { e -> runCatching { PlatformParsers.parseElemeStoreMenu(e.body) }.getOrNull() }
+                            val parsed = if (eleRiskBody) null else ev?.let { e ->
+                                runCatching {
+                                    withContext(Dispatchers.Default) { PlatformParsers.parseElemeStoreMenu(e.body) }
+                                }.getOrNull()
+                            }
                             if (parsed != null && parsed.dishes.isNotEmpty()) {
                                 pool.clearPendingVerifyUrl("eleme")
                                 eleList.clear()
@@ -793,7 +989,9 @@ class LocalWebViewEngine(
                                     u.contains("store.detail.head.query.v2", ignoreCase = true)
                                 }
                                 if (headEv != null) {
-                                    val headPromo = runCatching { PlatformParsers.parseElemeStoreHead(headEv.body) }.getOrNull()
+                                    val headPromo = runCatching {
+                                        withContext(Dispatchers.Default) { PlatformParsers.parseElemeStoreHead(headEv.body) }
+                                    }.getOrNull()
                                     if (headPromo != null) {
                                         val curShop = shopCache[cKey] ?: cached
                                         val mergedFr = (curShop.fullReductions + headPromo.fullReductions)
@@ -820,6 +1018,22 @@ class LocalWebViewEngine(
                             }
                         }
                     }
+                    if (eleList.isNotEmpty()) liveMenus["eleme"] = eleList.toList()
+                    liveNotes["eleme"] = pNotes.toList()
+                    val eleWarn = pNotes.any { it.contains("验证") || it.contains("尚未登录") || it.contains("暂未完整") }
+                    liveStages["eleme"] = PlatformStageStatus(
+                        platform = "eleme",
+                        label = when {
+                            pNotes.any { it.contains("滑块验证") } -> "需验证"
+                            eleList.isNotEmpty() -> "${eleList.size}道"
+                            else -> "0道"
+                        },
+                        done = true,
+                        isWarning = eleWarn,
+                        count = eleList.size
+                    )
+                    pool.scheduleIdleSleep("eleme", 2600L)
+                    if (!hitCache) emitProgressive(isFinal = false)
                 }
                 MenuPart("eleme", eleList, pNotes, hitCache)
             }
@@ -877,10 +1091,14 @@ class LocalWebViewEngine(
 
                                     if (ev.url.contains("shop_bpaas_prodlist", ignoreCase = true)) {
                                         if (jdCode601Regex.containsMatchIn(ev.body)) blocked601 = true
-                                        val parsed = runCatching { PlatformParsers.parseJdStoreProdList(ev.body) }.getOrDefault(emptyList())
+                                        val parsed = runCatching {
+                                            withContext(Dispatchers.Default) { PlatformParsers.parseJdStoreProdList(ev.body) }
+                                        }.getOrDefault(emptyList())
                                         parsed.forEach { d -> fullJdMap[d.skuId] = d }
                                     } else {
-                                        val extraCoupons = PlatformParsers.parseJdStoreCoupons(ev.body)
+                                        val extraCoupons = withContext(Dispatchers.Default) {
+                                            PlatformParsers.parseJdStoreCoupons(ev.body)
+                                        }
                                         if (extraCoupons.isNotEmpty()) {
                                             val cur = shopCache[cKey] ?: cached
                                             val merged = (cur.coupons + extraCoupons).distinctBy { "${it.threshold}_${it.discount}" }
@@ -911,11 +1129,31 @@ class LocalWebViewEngine(
                             }
                         }
                     }
+                    if (jdList.isNotEmpty()) liveMenus["jd"] = jdList
+                    liveNotes["jd"] = pNotes.toList()
+                    val jdWarn = pNotes.any { it.contains("验证") || it.contains("尚未登录") || it.contains("601") || it.contains("暂未抓到") }
+                    liveStages["jd"] = PlatformStageStatus(
+                        platform = "jd",
+                        label = when {
+                            pNotes.any { it.contains("尚未登录") } -> "未登录"
+                            pNotes.any { it.contains("滑块验证") } -> "需验证"
+                            jdList.isNotEmpty() -> "${jdList.size}道"
+                            else -> "0道"
+                        },
+                        done = true,
+                        isWarning = jdWarn,
+                        count = jdList.size
+                    )
+                    pool.scheduleIdleSleep("jd", 2600L)
+                    if (!hitCache) emitProgressive(isFinal = false)
                 }
                 MenuPart("jd", jdList, pNotes, hitCache)
             }
 
             listOf(mtDef.await(), eleDef.await(), jdDef.await())
+            }
+        } finally {
+            pool.scheduleIdleSleepAll(2600L)
         }
 
         val allFromCache = parts.filter { shopIds[it.platform] != null }.let { active ->
@@ -943,14 +1181,25 @@ class LocalWebViewEngine(
             lastMenuByPlatform[p] = list.toMutableList()
         }
 
-        // 开启 DeepSeek 时自动执行「全局最优规则 + AI 精准攻坚未满三平台菜品」（2~5 秒，零盲截）；未开启则走本地全局最优规则
-        val unified = if (menusByPlatform.size >= 2 && deepSeekAligner?.loadConfig()?.isReady == true) {
-            unifyWithOptionalAi(resolvedShopName, menusByPlatform, notes)
-        } else {
-            PlatformParsers.unifyMenus(menusByPlatform)
+        // 先把规则对齐后的完整菜单立刻上屏（可立即选菜加购），若开启 DeepSeek 再无阻塞精排刷新
+        val needAi = menusByPlatform.size >= 2 && deepSeekAligner?.loadConfig()?.isReady == true
+        if (needAi && onPartial != null) {
+            emitProgressive(aiStageNote = "DeepSeek 正在后台精排跨平台杯型（当前已可先选菜加购）...", isFinal = false)
         }
 
-        return MenuResponse(items = unified, fromCache = allFromCache, notes = notes)
+        val unified = if (needAi) {
+            unifyWithOptionalAi(resolvedShopName, menusByPlatform, notes)
+        } else {
+            withContext(Dispatchers.Default) { PlatformParsers.unifyMenus(menusByPlatform) }
+        }
+
+        val finalResp = MenuResponse(items = unified, fromCache = allFromCache, notes = notes)
+        if (onPartial != null) {
+            withContext(Dispatchers.Main) {
+                onPartial(finalResp, liveStages.toMap(), true)
+            }
+        }
+        return finalResp
     }
 
     /**
@@ -1156,36 +1405,39 @@ class LocalWebViewEngine(
             enrichedItems.add(item.copy(specLabel = targetSpec, platformSkus = mutableSkus.toMap()))
         }
 
-        // 第二步：按补齐后的真实 SKU + 真实配送费/满减/神券计算三家全成本
-        val quoteResults = platforms.map { (p, pName) ->
-            val sid = shopIds[p]
-            val elapsed = System.currentTimeMillis() - t0
-            if (sid.isNullOrBlank()) {
-                PlatformQuoteResult(
-                    platform = p,
-                    platformName = pName,
-                    status = "SHOP_NOT_FOUND",
-                    errorMessage = "当前搜索未匹配到该平台门店",
-                    shopName = shopName,
-                    elapsedMs = elapsed
-                )
-            } else {
-                val candidate = shopCache[cacheKey(p, sid)] ?: PlatformShopCandidate(
-                    platform = p,
-                    shopId = sid,
-                    shopName = shopName,
-                    baseDeliveryFee = 3.0,
-                    originalDeliveryFee = 3.0
-                )
-                PlatformParsers.calculatePlatformQuote(
-                    platform = p,
-                    platformName = pName,
-                    shop = candidate,
-                    items = enrichedItems,
-                    elapsedMs = elapsed
-                )
+        // 第二步：按补齐后的真实 SKU + 真实配送费/满减/神券计算三家全成本（切入 Default 线程防卡顿）
+        val quoteResults = withContext(Dispatchers.Default) {
+            platforms.map { (p, pName) ->
+                val sid = shopIds[p]
+                val elapsed = System.currentTimeMillis() - t0
+                if (sid.isNullOrBlank()) {
+                    PlatformQuoteResult(
+                        platform = p,
+                        platformName = pName,
+                        status = "SHOP_NOT_FOUND",
+                        errorMessage = "当前搜索未匹配到该平台门店",
+                        shopName = shopName,
+                        elapsedMs = elapsed
+                    )
+                } else {
+                    val candidate = shopCache[cacheKey(p, sid)] ?: PlatformShopCandidate(
+                        platform = p,
+                        shopId = sid,
+                        shopName = shopName,
+                        baseDeliveryFee = 3.0,
+                        originalDeliveryFee = 3.0
+                    )
+                    PlatformParsers.calculatePlatformQuote(
+                        platform = p,
+                        platformName = pName,
+                        shop = candidate,
+                        items = enrichedItems,
+                        elapsedMs = elapsed
+                    )
+                }
             }
         }
+        pool.scheduleIdleSleepAll(2200L)
 
         val validOrderable = quoteResults
             .filter {

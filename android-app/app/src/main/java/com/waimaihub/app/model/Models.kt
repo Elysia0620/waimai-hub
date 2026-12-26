@@ -34,7 +34,8 @@ data class PlatformShopCandidate(
     val coupons: List<CouponCandidate> = emptyList(),
     val previewDishes: List<PlatformDish> = emptyList(),
     val shopUrl: String? = null,
-    val deepLink: String? = null
+    val deepLink: String? = null,
+    val logoUrl: String = ""
 )
 
 @Serializable
@@ -73,7 +74,9 @@ data class PlatformDish(
     // 原始规格或描述信息（便于展示与发给 DeepSeek 做精准语义对齐）
     val rawSpec: String = "",
     // 是否为多规格起步价商品（接口未展开子 SKU 时用于提醒核对杯型）
-    val hasMultiSpec: Boolean = false
+    val hasMultiSpec: Boolean = false,
+    // 菜品缩略图 URL（直接取自已有接口字段，零额外请求）
+    val imageUrl: String = ""
 )
 
 @Serializable
@@ -91,7 +94,8 @@ data class UnifiedMenuItem(
     val maxPrice: Double = 0.0,
     val availablePlatforms: List<String> = emptyList(),
     val missingPlatforms: List<String> = emptyList(),
-    val platformDishes: Map<String, PlatformDish> = emptyMap()
+    val platformDishes: Map<String, PlatformDish> = emptyMap(),
+    val imageUrl: String = ""
 )
 
 @Serializable
@@ -153,6 +157,17 @@ data class QuoteBreakdown(
 )
 
 @Serializable
+data class QuoteItemLine(
+    val unifiedId: String,
+    val displayName: String,
+    val quantity: Int,
+    val specLabel: String = "",
+    val unitPrice: Double? = null,
+    val packageFee: Double = 0.0,
+    val matched: Boolean = false
+)
+
+@Serializable
 data class PlatformQuoteResult(
     val platform: String,
     val platformName: String,
@@ -166,7 +181,8 @@ data class PlatformQuoteResult(
     val checkoutUrl: String? = null,
     val deepLink: String? = null,
     val promoSummary: String = "",
-    val elapsedMs: Long = 0
+    val elapsedMs: Long = 0,
+    val itemLines: List<QuoteItemLine> = emptyList()
 )
 
 @Serializable
@@ -188,3 +204,18 @@ data class AiAlignConfig(
 ) {
     val isReady: Boolean get() = enabled && apiKey.trim().isNotEmpty()
 }
+
+enum class PlatformAuthState {
+    LOGGED_IN,
+    NEED_LOGIN,
+    NEED_VERIFY,
+    COOLDOWN
+}
+
+data class PlatformStageStatus(
+    val platform: String,
+    val label: String,
+    val done: Boolean = false,
+    val isWarning: Boolean = false,
+    val count: Int = 0
+)

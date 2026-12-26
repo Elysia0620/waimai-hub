@@ -1,126 +1,124 @@
 package com.waimaihub.app.ui.theme
 
+import android.app.Activity
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.core.view.WindowCompat
 
+/**
+ * 暖白精算 · 活力柑橘 Design System（WaimaiHub v1.1）
+ * 以高对比轻盈白卡、稳定等宽数字与三平台识别色构建外卖比价专用视觉语言。
+ */
 object WaimaiColors {
-    // 核心浅色消费级画布
-    val BgCanvas = Color(0xFFF5F6FA)
+    // 背景与表面层级
+    val BgCanvas = Color(0xFFF6F7F9)
+    val BgHeader = Color(0xFFFFFFFF)
     val SurfaceCard = Color(0xFFFFFFFF)
-    val SurfaceSubtle = Color(0xFFF0F2F7)
-    val SurfaceMuted = Color(0xFFE8ECF4)
-    val BorderHairline = Color(0xFFE6EAF2)
-    val BorderSoft = Color(0xFFEDF0F7)
+    val SurfaceSubtle = Color(0xFFF1F3F6)
+    val SurfaceElevated = Color(0xFFFAFBFD)
+    val RailBg = Color(0xFFF4F5F8)
 
-    // 文字墨色层级
-    val TextPrimary = Color(0xFF141824)
-    val TextSecondary = Color(0xFF5A6578)
-    val TextTertiary = Color(0xFF8C97AA)
-
-    // 品牌主强调色（外卖活力暖橙）
+    // 主品牌色：活力柑橘
     val BrandOrange = Color(0xFFFF5A1F)
     val BrandOrangeDark = Color(0xFFE0450E)
     val BrandOrangeSoft = Color(0xFFFFF1EB)
-    val BrandOrangeBorder = Color(0xFFFFD6C5)
+    val BrandOrangeBorder = Color(0xFFFFD0BC)
 
-    // 最省/成功语义（翡翠绿）
-    val DealGreen = Color(0xFF0EA567)
-    val DealGreenDark = Color(0xFF077346)
-    val DealGreenSoft = Color(0xFFE9FAF2)
-    val DealGreenBorder = Color(0xFFB7EED4)
+    // 省钱 / 最低价：翡翠绿
+    val DealGreen = Color(0xFF0A8754)
+    val DealGreenDark = Color(0xFF066940)
+    val DealGreenSoft = Color(0xFFE8F7F0)
+    val DealGreenBorder = Color(0xFFB3E6CF)
 
-    // 警告/凑单/风控提示（暖琥珀）
-    val WarnAmber = Color(0xFFD97706)
-    val WarnAmberDark = Color(0xFF92400E)
-    val WarnAmberSoft = Color(0xFFFFF7E6)
-    val WarnAmberBorder = Color(0xFFFDE1A9)
-
-    // 错误语义
-    val ErrorRed = Color(0xFFDC2626)
-    val ErrorRedSoft = Color(0xFFFEF2F2)
-
-    // AI 辅助对齐紫蓝
+    // AI / DeepSeek 点缀：星耀靛蓝
     val AiIndigo = Color(0xFF4F46E5)
     val AiIndigoSoft = Color(0xFFEEF2FF)
 
-    // 深色悬浮购物袋底座
-    val DockDark = Color(0xFF1A1F2E)
-    val DockDarkSubtle = Color(0xFF2B3246)
+    // 警示与错误
+    val WarnAmber = Color(0xFFD97706)
+    val WarnAmberSoft = Color(0xFFFEF3C7)
+    val WarnAmberBorder = Color(0xFFFDE68A)
+    val ErrorRed = Color(0xFFDC2626)
+    val ErrorRedSoft = Color(0xFFFEE2E2)
+
+    // 三大外卖平台品牌色
+    val MeituanYellow = Color(0xFFFFC300)
+    val MeituanText = Color(0xFF7A5300)
+    val MeituanSoft = Color(0xFFFFF8DB)
+
+    val ElemeBlue = Color(0xFF0091FF)
+    val ElemeText = Color(0xFF0062B8)
+    val ElemeSoft = Color(0xFFE8F4FF)
+
+    val JdRed = Color(0xFFE1251B)
+    val JdText = Color(0xFFB31912)
+    val JdSoft = Color(0xFFFFECEB)
+
+    // 文字与边框
+    val TextPrimary = Color(0xFF141821)
+    val TextSecondary = Color(0xFF525C6E)
+    val TextTertiary = Color(0xFF8B95A5)
+    val BorderHairline = Color(0xFFE6EAF0)
+    val BorderStrong = Color(0xFFD3DAE4)
+    val Scrim = Color(0x880E1320)
+
+    // 购物车深墨色胶囊底
+    val CartBarDark = Color(0xFF1B202C)
 }
 
-data class PlatformStyle(
+data class PlatformBrand(
     val code: String,
     val cnName: String,
-    val shortName: String,
+    val shortTag: String,
     val accent: Color,
-    val onAccent: Color,
     val container: Color,
-    val onContainer: Color,
-    val border: Color
+    val onContainer: Color
 )
 
 object PlatformBrands {
-    val meituan = PlatformStyle(
+    val Meituan = PlatformBrand(
         code = "meituan",
-        cnName = "美团外卖",
-        shortName = "美团",
-        accent = Color(0xFFFFB000),
-        onAccent = Color(0xFF2B1C00),
-        container = Color(0xFFFFF8E1),
-        onContainer = Color(0xFF8A5600),
-        border = Color(0xFFFFE082)
+        cnName = "美团",
+        shortTag = "美",
+        accent = WaimaiColors.MeituanYellow,
+        container = WaimaiColors.MeituanSoft,
+        onContainer = WaimaiColors.MeituanText
     )
-
-    val eleme = PlatformStyle(
+    val Eleme = PlatformBrand(
         code = "eleme",
         cnName = "饿了么",
-        shortName = "饿了么",
-        accent = Color(0xFF0099FF),
-        onAccent = Color(0xFFFFFFFF),
-        container = Color(0xFFE8F6FF),
-        onContainer = Color(0xFF005EA8),
-        border = Color(0xFFB3E0FF)
+        shortTag = "饿",
+        accent = WaimaiColors.ElemeBlue,
+        container = WaimaiColors.ElemeSoft,
+        onContainer = WaimaiColors.ElemeText
     )
-
-    val jd = PlatformStyle(
+    val Jd = PlatformBrand(
         code = "jd",
-        cnName = "京东秒送",
-        shortName = "京东",
-        accent = Color(0xFFE1251B),
-        onAccent = Color(0xFFFFFFFF),
-        container = Color(0xFFFFECEB),
-        onContainer = Color(0xFFB31910),
-        border = Color(0xFFFFC4C0)
+        cnName = "京东",
+        shortTag = "京",
+        accent = WaimaiColors.JdRed,
+        container = WaimaiColors.JdSoft,
+        onContainer = WaimaiColors.JdText
     )
 
-    private val fallback = PlatformStyle(
-        code = "other",
-        cnName = "其他",
-        shortName = "其他",
-        accent = Color(0xFF64748B),
-        onAccent = Color(0xFFFFFFFF),
-        container = Color(0xFFF1F5F9),
-        onContainer = Color(0xFF334155),
-        border = Color(0xFFCBD5E1)
-    )
-
-    fun of(code: String): PlatformStyle = when (code) {
-        "meituan" -> meituan
-        "eleme" -> eleme
-        "jd" -> jd
-        else -> fallback.copy(code = code, cnName = code, shortName = code)
+    fun of(code: String): PlatformBrand = when (code) {
+        "meituan" -> Meituan
+        "eleme" -> Eleme
+        else -> Jd
     }
-
-    val all = listOf(meituan, eleme, jd)
 }
 
 private val WaimaiLightColorScheme = lightColorScheme(
@@ -143,74 +141,87 @@ private val WaimaiLightColorScheme = lightColorScheme(
     surfaceVariant = WaimaiColors.SurfaceSubtle,
     onSurfaceVariant = WaimaiColors.TextSecondary,
     outline = WaimaiColors.BorderHairline,
-    outlineVariant = WaimaiColors.BorderSoft,
+    outlineVariant = WaimaiColors.BorderStrong,
     error = WaimaiColors.ErrorRed,
-    errorContainer = WaimaiColors.ErrorRedSoft,
-    onErrorContainer = WaimaiColors.ErrorRed
+    onError = Color.White
 )
 
 private val WaimaiTypography = Typography(
-    headlineMedium = TextStyle(
-        fontSize = 24.sp,
-        lineHeight = 30.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = (-0.4).sp
+    headlineLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 28.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.5).sp,
+        fontFeatureSettings = "tnum"
     ),
-    headlineSmall = TextStyle(
-        fontSize = 20.sp,
-        lineHeight = 26.sp,
+    headlineMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
-        letterSpacing = (-0.2).sp
+        fontSize = 21.sp,
+        lineHeight = 27.sp,
+        letterSpacing = (-0.3).sp
     ),
     titleLarge = TextStyle(
-        fontSize = 18.sp,
-        lineHeight = 24.sp,
-        fontWeight = FontWeight.Bold
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 17.sp,
+        lineHeight = 23.sp
     ),
     titleMedium = TextStyle(
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
-        fontWeight = FontWeight.SemiBold
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 15.sp,
+        lineHeight = 21.sp
     ),
     titleSmall = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.SemiBold
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.5.sp,
+        lineHeight = 19.sp
     ),
     bodyLarge = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 22.sp,
-        fontWeight = FontWeight.Normal
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.5.sp,
+        lineHeight = 20.sp
     ),
     bodyMedium = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.Normal
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 13.sp,
+        lineHeight = 18.sp
     ),
     bodySmall = TextStyle(
-        fontSize = 12.sp,
-        lineHeight = 17.sp,
-        fontWeight = FontWeight.Normal
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 11.5.sp,
+        lineHeight = 16.sp
     ),
     labelLarge = TextStyle(
-        fontSize = 14.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.SemiBold
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp,
+        lineHeight = 17.sp
     ),
     labelMedium = TextStyle(
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        fontWeight = FontWeight.Medium
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.5.sp,
+        lineHeight = 15.sp,
+        fontFeatureSettings = "tnum"
     ),
     labelSmall = TextStyle(
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
-        fontWeight = FontWeight.Medium
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 10.5.sp,
+        lineHeight = 13.sp,
+        fontFeatureSettings = "tnum"
     )
 )
 
 private val WaimaiShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(8.dp),
     medium = RoundedCornerShape(14.dp),
     large = RoundedCornerShape(18.dp),
     extraLarge = RoundedCornerShape(24.dp)
@@ -218,6 +229,20 @@ private val WaimaiShapes = Shapes(
 
 @Composable
 fun WaimaiHubTheme(content: @Composable () -> Unit) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window
+            if (window != null) {
+                window.statusBarColor = Color.Transparent.toArgb()
+                window.navigationBarColor = Color.Transparent.toArgb()
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = true
+                controller.isAppearanceLightNavigationBars = true
+            }
+        }
+    }
+
     MaterialTheme(
         colorScheme = WaimaiLightColorScheme,
         typography = WaimaiTypography,

@@ -3,6 +3,8 @@ package com.waimaihub.app.webview
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -58,6 +60,57 @@ class OffscreenWebViewPool(private val context: Context) {
     private val recentEvents = ConcurrentHashMap<String, java.util.concurrent.ConcurrentLinkedDeque<CapturedApiEvent>>()
     private val _capturedEvents = MutableSharedFlow<CapturedApiEvent>(replay = 24, extraBufferCapacity = 128)
     val capturedEvents: SharedFlow<CapturedApiEvent> = _capturedEvents
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val sleepRunnables = ConcurrentHashMap<String, Runnable>()
+    @Volatile
+    private var foregroundPlatform: String? = null
+
+    /**
+     * 唤醒指定平台 WebView（取消待休眠任务并恢复 JS/渲染），仅在采集中或前台浮层交互期间保持活跃。
+     */
+    fun wakePlatform(platform: String) {
+        sleepRunnables.remove(platform)?.let { mainHandler.removeCallbacks(it) }
+        webViews[platform]?.let { wv ->
+            mainHandler.post {
+                runCatching { wv.onResume() }
+            }
+        }
+    }
+
+    /**
+     * 标记当前用户正在前台交互的平台（前台浮层打开时绝不休眠；关闭后延迟休眠释放 GPU 与主线程）。
+     */
+    fun setForegroundPlatform(platform: String?) {
+        val prev = foregroundPlatform
+        foregroundPlatform = platform
+        if (platform != null) {
+            wakePlatform(platform)
+        }
+        if (prev != null && prev != platform) {
+            scheduleIdleSleep(prev, 2200L)
+        }
+    }
+
+    /**
+     * 采集完成后延迟冻结后台 WebView 的动画、倒计时与合成层重绘，彻底释放 GPU/CPU（Cookie 与页面状态完整保留）。
+     */
+    fun scheduleIdleSleep(platform: String, delayMs: Long = 2500L) {
+        sleepRunnables.remove(platform)?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (foregroundPlatform == platform) return@Runnable
+            if (pending.values.any { it.platform == platform }) return@Runnable
+            webViews[platform]?.let { wv ->
+                runCatching { wv.onPause() }
+            }
+        }
+        sleepRunnables[platform] = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    fun scheduleIdleSleepAll(delayMs: Long = 2200L) {
+        listOf("meituan", "eleme", "jd").forEach { scheduleIdleSleep(it, delayMs) }
+    }
 
     @Volatile
     var currentLat: Double = 31.230416
@@ -310,14 +363,18 @@ class OffscreenWebViewPool(private val context: Context) {
 
     suspend fun navigate(platform: String, url: String) {
         withContext(Dispatchers.Main) {
+            wakePlatform(platform)
             val wv = getOrCreate(platform)
+            wv.onResume()
             wv.loadUrl(url)
         }
     }
 
     suspend fun reload(platform: String) {
         withContext(Dispatchers.Main) {
+            wakePlatform(platform)
             val wv = getOrCreate(platform)
+            wv.onResume()
             wv.reload()
         }
     }
@@ -329,7 +386,9 @@ class OffscreenWebViewPool(private val context: Context) {
     suspend fun evalJs(platform: String, js: String): String {
         val deferred = CompletableDeferred<String>()
         withContext(Dispatchers.Main) {
+            wakePlatform(platform)
             val wv = getOrCreate(platform)
+            wv.onResume()
             wv.evaluateJavascript(bridgeJs, null)
             wv.evaluateJavascript(js) { res ->
                 deferred.complete(res ?: "null")
@@ -378,7 +437,9 @@ class OffscreenWebViewPool(private val context: Context) {
         pending[reqId] = PendingAction(platform, deferred)
 
         withContext(Dispatchers.Main) {
+            wakePlatform(platform)
             val wv = getOrCreate(platform)
+            wv.onResume()
             val escaped = payloadJson.replace("\\", "\\\\").replace("'", "\\'")
             val envJs = "try{Object.defineProperty(window,'__WAIMAI_PLATFORM__',{value:'$platform',enumerable:false,configurable:true,writable:true});Object.defineProperty(window,'__WAIMAI_GEO__',{value:{lat:$currentLat,lng:$currentLng},enumerable:false,configurable:true,writable:true});}catch(e){window.__WAIMAI_PLATFORM__='$platform';window.__WAIMAI_GEO__={lat:$currentLat,lng:$currentLng};}"
             wv.evaluateJavascript(envJs, null)
@@ -394,6 +455,8 @@ class OffscreenWebViewPool(private val context: Context) {
     }
 
     fun destroyAll() {
+        sleepRunnables.values.forEach { mainHandler.removeCallbacks(it) }
+        sleepRunnables.clear()
         webViews.values.forEach { it.destroy() }
         webViews.clear()
         pending.clear()

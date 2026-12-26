@@ -467,6 +467,10 @@ class DeepSeekAligner(context: Context) {
             }
             val conf = if (grp.confidence == "medium") "medium" else "high"
             val stableSig = avail.mapNotNull { p -> platMap[p]?.let { "$p:${it.skuId}" } }.joinToString("|")
+            val bestImg = listOf("meituan", "eleme", "jd")
+                .mapNotNull { platMap[it]?.imageUrl?.takeIf { u -> u.isNotBlank() } }
+                .firstOrNull()
+                .orEmpty()
             aiUnified.add(
                 UnifiedMenuItem(
                     unifiedId = "ai_${stableSig.hashCode()}_${PlatformParsers.normalizeBaseDishName(baseDisplay).hashCode()}_${resolvedSpec.hashCode()}",
@@ -482,7 +486,8 @@ class DeepSeekAligner(context: Context) {
                     maxPrice = prices.maxOrNull() ?: 0.0,
                     availablePlatforms = avail,
                     missingPlatforms = missing,
-                    platformDishes = platMap
+                    platformDishes = platMap,
+                    imageUrl = bestImg
                 )
             )
         }

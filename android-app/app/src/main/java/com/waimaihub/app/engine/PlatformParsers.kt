@@ -70,6 +70,27 @@ object PlatformParsers {
             .trim()
     }
 
+    fun normalizeImageUrl(raw: String?, elemeHashFallback: Boolean = false): String {
+        val s = raw?.trim().orEmpty()
+        if (s.isBlank()) return ""
+        return when {
+            s.startsWith("https://") -> s
+            s.startsWith("http://") -> "https://" + s.removePrefix("http://")
+            s.startsWith("//") -> "https:$s"
+            elemeHashFallback && s.length >= 16 && !s.contains("/") -> {
+                val ext = when {
+                    s.endsWith("png", ignoreCase = true) -> "png"
+                    s.endsWith("jpeg", ignoreCase = true) -> "jpeg"
+                    s.endsWith("gif", ignoreCase = true) -> "gif"
+                    s.endsWith("webp", ignoreCase = true) -> "webp"
+                    else -> "jpeg"
+                }
+                "https://cube.elemecdn.com/${s[0]}/${s.substring(1, 3)}/${s.substring(3)}.$ext"
+            }
+            else -> ""
+        }
+    }
+
     fun extractFirstNumber(text: String?, defaultVal: Double = 0.0): Double {
         if (text.isNullOrBlank()) return defaultVal
         return numRe.find(text)?.groupValues?.get(1)?.toDoubleOrNull() ?: defaultVal
@@ -260,6 +281,7 @@ object PlatformParsers {
             sd["product_list"].asArr?.forEach { prodEl ->
                 val pObj = prodEl.asObj ?: return@forEach
                 val pName = pObj["product_name"].asStr?.trim() ?: return@forEach
+                val pImg = normalizeImageUrl(pObj["picture"].asStr ?: pObj["pic_url"].asStr ?: pObj["pic"].asStr)
                 val basePrice = pObj["price"].asDbl
                     ?: extractFirstNumber(pObj["activity_info"].asObj?.get("activity_price").asStr, 0.0)
                 val baseOrig = pObj["original_price"].asDbl ?: basePrice
@@ -295,7 +317,8 @@ object PlatformParsers {
                                     packageFee = sObj["box_fee"].asDbl ?: 1.0,
                                     specLabel = extractSpecLabel(pName, sSpecRaw),
                                     rawSpec = sSpecRaw,
-                                    hasMultiSpec = true
+                                    hasMultiSpec = true,
+                                    imageUrl = normalizeImageUrl(sObj["picture"].asStr).ifBlank { pImg }
                                 )
                             )
                         }
@@ -318,7 +341,8 @@ object PlatformParsers {
                             packageFee = if (boxFeeRaw != null && boxFeeRaw >= 0.0) boxFeeRaw else 0.0,
                             specLabel = specLbl,
                             rawSpec = rawSpec,
-                            hasMultiSpec = (pObj["has_multi_sku"].asBool == true)
+                            hasMultiSpec = (pObj["has_multi_sku"].asBool == true),
+                            imageUrl = pImg
                         )
                     )
                 }
@@ -326,6 +350,7 @@ object PlatformParsers {
 
             val scheme = sd["scheme"].asStr
                 ?: "imeituan://www.meituan.com/takeout/food/menu?poi_id_str=${URLEncoder.encode(poiIdStr, "UTF-8")}"
+            val shopLogo = normalizeImageUrl(sd["pic_url"].asStr ?: sd["poi_pic"].asStr ?: sd["pic"].asStr)
 
             shops.add(
                 PlatformShopCandidate(
@@ -346,7 +371,8 @@ object PlatformParsers {
                     coupons = coupons,
                     previewDishes = dishes,
                     shopUrl = "https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=-100&poi_id_str=$poiIdStr",
-                    deepLink = scheme
+                    deepLink = scheme,
+                    logoUrl = shopLogo
                 )
             )
             if (shops.size >= 8) break
@@ -515,6 +541,10 @@ object PlatformParsers {
                 info["foods"].asArr?.forEach { fEl ->
                     val fo = fEl.asObj ?: return@forEach
                     val fn = fo["name"].asStr?.trim() ?: return@forEach
+                    val fImg = normalizeImageUrl(
+                        fo["imagePath"].asStr ?: fo["imageUrl"].asStr ?: fo["imageHash"].asStr ?: fo["picUrl"].asStr,
+                        elemeHashFallback = true
+                    )
                     val sellPrice = fo["price"].asDbl
                         ?: fo["sellPrice"].asDbl
                         ?: fo["predictPrice"].asDbl
@@ -553,7 +583,8 @@ object PlatformParsers {
                                         packageFee = sfo["packing_fee"].asDbl ?: 1.0,
                                         specLabel = sfLabel,
                                         rawSpec = sfSpecs.ifBlank { rawSpec },
-                                        hasMultiSpec = true
+                                        hasMultiSpec = true,
+                                        imageUrl = fImg
                                     )
                                 )
                             }
@@ -575,12 +606,17 @@ object PlatformParsers {
                                 packageFee = fo["packingFee"].asDbl ?: 1.0,
                                 specLabel = extractSpecLabel(fn, rawSpec),
                                 rawSpec = rawSpec,
-                                hasMultiSpec = (fo["hasMultiSpec"].asBool == true)
+                                hasMultiSpec = (fo["hasMultiSpec"].asBool == true),
+                                imageUrl = fImg
                             )
                         )
                     }
                 }
 
+                val eleLogo = normalizeImageUrl(
+                    rest["imagePath"].asStr ?: rest["imageHash"].asStr ?: rest["logo"].asStr ?: rest["restaurantLogo"].asStr,
+                    elemeHashFallback = true
+                )
                 shops.add(
                     PlatformShopCandidate(
                         platform = "eleme",
@@ -598,7 +634,8 @@ object PlatformParsers {
                         coupons = coupons,
                         previewDishes = dishes,
                         shopUrl = scheme,
-                        deepLink = "eleme://restaurant?restaurant_id=$sid"
+                        deepLink = "eleme://restaurant?restaurant_id=$sid",
+                        logoUrl = eleLogo
                     )
                 )
                 if (shops.size >= 8) break
@@ -820,6 +857,7 @@ object PlatformParsers {
                                 so["subTitle"].asStr
                             ).joinToString(" ").trim()
                             if (sellP > 0) {
+                                val jdDishImg = normalizeImageUrl(so["imgUrl"].asStr ?: so["imageUrl"].asStr ?: so["picUrl"].asStr)
                                 dishes.add(
                                     PlatformDish(
                                         platform = "jd",
@@ -830,13 +868,15 @@ object PlatformParsers {
                                         originalPrice = origP,
                                         packageFee = 1.0,
                                         specLabel = extractSpecLabel(sn, rawSpec),
-                                        rawSpec = rawSpec
+                                        rawSpec = rawSpec,
+                                        imageUrl = jdDishImg
                                     )
                                 )
                             }
                         }
                         val storeUrl = el["jumpUrl"].asStr?.takeIf { it.startsWith("http") }
                             ?: "https://hour.jd.com/msstore/index?launchChannel=JDJL&venderId=$venderId&storeId=$sid&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D"
+                        val jdLogo = normalizeImageUrl(el["storeLogo"].asStr ?: el["logo"].asStr ?: el["imgUrl"].asStr)
                         shops.add(
                             PlatformShopCandidate(
                                 platform = "jd",
@@ -854,7 +894,8 @@ object PlatformParsers {
                                 coupons = coupons,
                                 previewDishes = dishes,
                                 shopUrl = storeUrl,
-                                deepLink = "openapp.jdmobile://virtual?params=${URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$sid"}""", "UTF-8")}"
+                                deepLink = "openapp.jdmobile://virtual?params=${URLEncoder.encode("""{"category":"jump","des":"jddj","storeId":"$sid"}""", "UTF-8")}",
+                                logoUrl = jdLogo
                             )
                         )
                     }
@@ -974,6 +1015,7 @@ object PlatformParsers {
             val s = entry.obj
             val spuName = unescapeHtml(s["name"].asStr?.trim().orEmpty())
             if (spuName.isBlank() || spuName == "温馨提示") continue
+            val spuImg = normalizeImageUrl(s["picture"].asStr ?: s["pic_url"].asStr ?: s["pic"].asStr)
             val skus = s["skus"].asArr.orEmpty()
             val unit = s["unit"].asStr.orEmpty()
 
@@ -986,7 +1028,8 @@ object PlatformParsers {
                         PlatformDish(
                             platform = "meituan", skuId = spuId, spuId = spuId, name = spuName,
                             category = cat, price = minP, originalPrice = minP, packageFee = 1.0,
-                            inStock = true, specLabel = lbl, rawSpec = unit, hasMultiSpec = false
+                            inStock = true, specLabel = lbl, rawSpec = unit, hasMultiSpec = false,
+                            imageUrl = spuImg
                         )
                     )
                 }
@@ -1028,7 +1071,8 @@ object PlatformParsers {
                         inStock = (sk["status"].asInt ?: 0) == 0,
                         specLabel = cupLbl,
                         rawSpec = sk["spec"].asStr.orEmpty().take(40),
-                        hasMultiSpec = false
+                        hasMultiSpec = false,
+                        imageUrl = normalizeImageUrl(sk["picture"].asStr).ifBlank { spuImg }
                     )
                 )
             }
@@ -1180,6 +1224,10 @@ object PlatformParsers {
             val it = entry.obj
             val itemName = unescapeHtml(it["name"].asStr?.trim().orEmpty())
             val descText = unescapeHtml(it["description"].asStr.orEmpty())
+            val eleImg = normalizeImageUrl(
+                it["imageUrl"].asStr ?: it["imagePath"].asStr ?: it["imageHash"].asStr ?: it["picUrl"].asStr ?: it["photo"].asStr,
+                elemeHashFallback = true
+            )
             val sfs = it["specFoods"].asArr
 
             if (!sfs.isNullOrEmpty()) {
@@ -1258,7 +1306,8 @@ object PlatformParsers {
                             inStock = sf["soldOut"].asBool != true,
                             specLabel = lbl,
                             rawSpec = best.specVal.take(30),
-                            hasMultiSpec = distinctPrices.size > 1 && lbl.isBlank()
+                            hasMultiSpec = distinctPrices.size > 1 && lbl.isBlank(),
+                            imageUrl = eleImg
                         )
                     )
                     added++
@@ -1284,7 +1333,8 @@ object PlatformParsers {
                     inStock = true,
                     specLabel = lbl,
                     rawSpec = "",
-                    hasMultiSpec = false
+                    hasMultiSpec = false,
+                    imageUrl = eleImg
                 )
             )
         }
@@ -1311,6 +1361,7 @@ object PlatformParsers {
                 val p = pEl.asObj ?: continue
                 val skuId = p["skuId"].asStr ?: continue
                 val name = p["skuName"].asStr?.trim() ?: continue
+                val jdImg = normalizeImageUrl(p["imgUrl"].asStr ?: p["imageUrl"].asStr ?: p["picUrl"].asStr)
                 val basePrice = extractFirstNumber(
                     p["realTimePrice"].asStr
                         ?: p["handPrice"].asStr
@@ -1374,7 +1425,8 @@ object PlatformParsers {
                                     inStock = (co["stockCount"].asInt ?: 1) > 0,
                                     specLabel = cSpecLabel,
                                     rawSpec = cSpecRaw.ifBlank { rawSpec },
-                                    hasMultiSpec = true
+                                    hasMultiSpec = true,
+                                    imageUrl = normalizeImageUrl(co["imgUrl"].asStr).ifBlank { jdImg }
                                 )
                             )
                         }
@@ -1397,7 +1449,8 @@ object PlatformParsers {
                             inStock = inStock,
                             specLabel = extractSpecLabel(name, rawSpec),
                             rawSpec = rawSpec,
-                            hasMultiSpec = isMultiSpec
+                            hasMultiSpec = isMultiSpec,
+                            imageUrl = jdImg
                         )
                     )
                 }
@@ -1904,6 +1957,10 @@ object PlatformParsers {
             }
 
             val stableSig = platforms.mapNotNull { p -> dishMap[p]?.let { "$p:${it.skuId}" } }.joinToString("|")
+            val bestImg = listOf("meituan", "eleme", "jd")
+                .mapNotNull { dishMap[it]?.imageUrl?.takeIf { u -> u.isNotBlank() } }
+                .firstOrNull()
+                .orEmpty()
             UnifiedMenuItem(
                 unifiedId = "u_${stableSig.hashCode()}_${anchorNode.norm.hashCode()}_${resolvedSpec.hashCode()}",
                 displayName = display,
@@ -1918,7 +1975,8 @@ object PlatformParsers {
                 maxPrice = prices.maxOrNull() ?: 0.0,
                 availablePlatforms = avail,
                 missingPlatforms = missing,
-                platformDishes = dishMap.toMap()
+                platformDishes = dishMap.toMap(),
+                imageUrl = bestImg
             )
         }.sortedWith(
             compareBy<UnifiedMenuItem> { isSideDishCategory(it.category) }
@@ -2032,6 +2090,7 @@ object PlatformParsers {
         elapsedMs: Long
     ): PlatformQuoteResult {
         val missing = mutableListOf<String>()
+        val itemLines = mutableListOf<QuoteItemLine>()
         var goodsPrice = 0.0
         var packageFee = 0.0
 
@@ -2039,9 +2098,31 @@ object PlatformParsers {
             val sku = item.platformSkus[platform]
             if (sku == null) {
                 missing.add(item.displayName)
+                itemLines.add(
+                    QuoteItemLine(
+                        unifiedId = item.unifiedId,
+                        displayName = item.displayName,
+                        quantity = item.quantity,
+                        specLabel = item.specLabel,
+                        unitPrice = null,
+                        packageFee = 0.0,
+                        matched = false
+                    )
+                )
             } else {
                 goodsPrice += sku.unitPrice * item.quantity
                 packageFee += sku.packageFee * item.quantity
+                itemLines.add(
+                    QuoteItemLine(
+                        unifiedId = item.unifiedId,
+                        displayName = item.displayName,
+                        quantity = item.quantity,
+                        specLabel = item.specLabel,
+                        unitPrice = sku.unitPrice,
+                        packageFee = sku.packageFee,
+                        matched = true
+                    )
+                )
             }
         }
 
@@ -2130,7 +2211,8 @@ object PlatformParsers {
             checkoutUrl = shop.shopUrl,
             deepLink = shop.deepLink,
             promoSummary = promoSummary,
-            elapsedMs = elapsedMs
+            elapsedMs = elapsedMs,
+            itemLines = itemLines
         )
     }
 }
