@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * Tier 4 · 内嵌 LSPosed 协议直读模块入口（xposed_init）：
  * 1. 严格白名单：仅在美团 / 饿了么 / 淘宝 / 京东 6 个官方外卖 App（及自身状态自检）生效；
- * 2. 采用通用 org.json.JSONObject / Gson.fromJson 特征快筛 Hook（零硬编码混淆类名，跨版本抗升级）；
+ * 2. 多引擎通用快筛 Hook：同时覆盖 org.json.JSONObject、Gson、Alibaba FastJson/FastJson2、
+ *    JDJSON、MtopResponse.getBytedata() 与 OkHttp3 ResponseBody.string()，跨版本抗混淆；
  * 3. 所有 IPC 均在单线程守护线程池异步推送，绝不阻塞目标 App 主线程。
  */
 class WaimaiXposedEntry : IXposedHookLoadPackage {
@@ -46,7 +47,6 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         val pkg = lpparam.packageName ?: return
 
-        // 若用户把 WaimaiHub 自身也勾入作用域，直接点亮自检状态
         if (pkg == "com.waimaihub.app") {
             runCatching {
                 XposedHelpers.findAndHookMethod(
@@ -64,8 +64,9 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
 
         val platform = PKG_TO_PLATFORM[pkg] ?: return
+        val cl = lpparam.classLoader
 
-        // 1. 捕获 Application Context 并在加载时向 WaimaiHub 发送一次轻心跳
+        // 1. 捕获 Application Context 并上报心跳
         runCatching {
             XposedHelpers.findAndHookMethod(
                 Application::class.java,
@@ -81,7 +82,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
             )
         }
 
-        // 2. 通用 org.json.JSONObject(String) 特征快筛 Hook
+        // 2. org.json.JSONObject(String)
         runCatching {
             XposedHelpers.findAndHookConstructor(
                 JSONObject::class.java,
@@ -95,16 +96,46 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
             )
         }
 
-        // 3. 兼容 Gson 反序列化路径（若目标 App 存在 com.google.gson.Gson）
+        // 3. Gson.fromJson(String, ...)
+        hookStringArgMethods(cl, "com.google.gson.Gson", "fromJson", platform)
+
+        // 4. Alibaba FastJson / FastJson2（饿了么 / 淘宝 / 京东主力 JSON 引擎）
+        hookStringArgMethods(cl, "com.alibaba.fastjson.JSON", "parseObject", platform)
+        hookStringArgMethods(cl, "com.alibaba.fastjson.JSON", "parse", platform)
+        hookStringArgMethods(cl, "com.alibaba.fastjson2.JSON", "parseObject", platform)
+
+        // 5. 京东自研 JDJSON
+        hookStringArgMethods(cl, "com.jd.framework.json.JDJSON", "parseObject", platform)
+
+        // 6. 阿里 MTOP 响应体（饿了么 / 淘宝闪购）
         runCatching {
-            val gsonClass = XposedHelpers.findClassIfExists("com.google.gson.Gson", lpparam.classLoader)
-            if (gsonClass != null) {
+            val mtopResp = XposedHelpers.findClassIfExists("mtopsdk.mtop.domain.MtopResponse", cl)
+            if (mtopResp != null) {
                 XposedBridge.hookAllMethods(
-                    gsonClass,
-                    "fromJson",
+                    mtopResp,
+                    "getBytedata",
                     object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            val raw = param.args.firstOrNull() as? String ?: return
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val bytes = param.result as? ByteArray ?: return
+                            if (bytes.size in 450..2_000_000) {
+                                inspectAndForward(platform, String(bytes, Charsets.UTF_8))
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        // 7. OkHttp3 ResponseBody.string()（美团 / 京东 / 通用网络层）
+        runCatching {
+            val respBody = XposedHelpers.findClassIfExists("okhttp3.ResponseBody", cl)
+            if (respBody != null) {
+                XposedBridge.hookAllMethods(
+                    respBody,
+                    "string",
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val raw = param.result as? String ?: return
                             inspectAndForward(platform, raw)
                         }
                     }
@@ -113,15 +144,37 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
     }
 
+    private fun hookStringArgMethods(cl: ClassLoader, className: String, methodName: String, platform: String) {
+        runCatching {
+            val cls = XposedHelpers.findClassIfExists(className, cl) ?: return
+            XposedBridge.hookAllMethods(
+                cls,
+                methodName,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val first = param.args?.firstOrNull() ?: return
+                        when (first) {
+                            is String -> inspectAndForward(platform, first)
+                            is ByteArray -> if (first.size in 450..2_000_000) {
+                                inspectAndForward(platform, String(first, Charsets.UTF_8))
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
+
     private fun inspectAndForward(platform: String, raw: String) {
         val len = raw.length
-        if (len < 450 || len > 1_800_000) return
-        if (!raw.startsWith("{")) return
+        if (len < 450 || len > 2_000_000) return
+        val trimmedStart = raw.firstOrNull { !it.isWhitespace() } ?: return
+        if (trimmedStart != '{') return
 
         val kind = classifyPayload(platform, raw) ?: return
         val now = System.currentTimeMillis()
-        val sig = (len.toLong() shl 32) xor raw.take(128).hashCode().toLong()
-        if (sig == lastSentHash.get() && now - lastSentTime.get() < 1500L) return
+        val sig = (len.toLong() shl 32) xor raw.take(160).hashCode().toLong()
+        if (sig == lastSentHash.get() && now - lastSentTime.get() < 1200L) return
         lastSentHash.set(sig)
         lastSentTime.set(now)
 
@@ -141,18 +194,20 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
     private fun classifyPayload(platform: String, raw: String): String? {
         return when (platform) {
             "meituan" -> when {
-                raw.contains("\"food_spu_tags\"") || raw.contains("\"product_spu_list\"") -> "menu"
+                raw.contains("\"food_spu_tags\"") || raw.contains("\"product_spu_list\"") ||
+                    (raw.contains("\"spus\"") && raw.contains("\"skus\"")) -> "menu"
                 raw.contains("\"module_list\"") && (raw.contains("wm_poi_id") || raw.contains("poi_id_str")) -> "search"
                 else -> null
             }
             "eleme" -> when {
-                raw.contains("\"itemGroups\"") && raw.contains("\"specFoods\"") -> "menu"
+                raw.contains("\"itemGroups\"") && (raw.contains("\"specFoods\"") || raw.contains("\"items\"")) -> "menu"
                 raw.contains("\"storeHead\"") || (raw.contains("\"shopInfo\"") && raw.contains("\"activities\"")) -> "head"
                 raw.contains("\"restaurant\"") && raw.contains("\"foods\"") -> "search"
                 else -> null
             }
             "jd" -> when {
-                raw.contains("\"searchResultVOList\"") || raw.contains("\"skuList\"") || raw.contains("\"prodList\"") -> "menu"
+                raw.contains("\"prodList\"") || raw.contains("\"searchResultVOList\"") ||
+                    (raw.contains("\"skuName\"") && (raw.contains("\"realTimePrice\"") || raw.contains("\"skuId\""))) -> "menu"
                 raw.contains("\"storeId\"") && raw.contains("\"storeName\"") -> "search"
                 else -> null
             }

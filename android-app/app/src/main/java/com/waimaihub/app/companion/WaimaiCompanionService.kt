@@ -29,6 +29,29 @@ class WaimaiCompanionService : AccessibilityService() {
     companion object {
         private const val TAG = "WaimaiCompanion"
 
+        @Volatile
+        private var activeInstance: WaimaiCompanionService? = null
+
+        private val PLATFORM_TO_PACKAGES = mapOf(
+            "meituan" to listOf("com.sankuai.meituan.takeoutnew", "com.sankuai.meituan"),
+            "eleme" to listOf("me.ele", "com.taobao.taobao"),
+            "jd" to listOf("com.jingdong.app.mall", "com.jingdong.pdj")
+        )
+
+        /**
+         * 供 VirtualDisplayCollector 在后台虚拟屏每次加载/翻页后主动同步触发一次跨屏抓树，
+         * 彻底不依赖目标 App 是否恰好抛出 AccessibilityEvent。
+         */
+        fun triggerActiveScan(platform: String): Boolean {
+            val svc = activeInstance ?: return false
+            val pkgs = PLATFORM_TO_PACKAGES[platform] ?: return false
+            for (pkg in pkgs) {
+                val hit = svc.scanPackageNow(pkg, platform)
+                if (hit) return true
+            }
+            return false
+        }
+
         private val PACKAGE_TO_PLATFORM = mapOf(
             "com.sankuai.meituan" to "meituan",
             "com.sankuai.meituan.takeoutnew" to "meituan",
@@ -115,8 +138,29 @@ class WaimaiCompanionService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        activeInstance = this
         OfficialAppCompanionStore.init(applicationContext)
-        Log.i(TAG, "WaimaiCompanionService connected (strict package whitelist)")
+        Log.i(TAG, "WaimaiCompanionService connected (strict package whitelist + multi-display)")
+    }
+
+    internal fun scanPackageNow(pkg: String, platform: String): Boolean {
+        val (root, winWidth, winHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return false
+        val screenWidth = winWidth.coerceAtLeast(720)
+        val screenHeight = winHeight.coerceAtLeast(1200)
+        val nodes = ArrayList<TextNode>(180)
+        try {
+            collectVisibleTexts(root, 0, nodes)
+        } catch (t: Throwable) {
+            Log.w(TAG, "scanPackageNow collectVisibleTexts error: ${t.message}")
+            return false
+        } finally {
+            runCatching { root.recycle() }
+        }
+        if (nodes.size < 4) return false
+        return runCatching {
+            parseAndRecord(pkg, platform, nodes, screenWidth, screenHeight)
+            true
+        }.getOrDefault(false)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -199,6 +243,7 @@ class WaimaiCompanionService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (activeInstance === this) activeInstance = null
         runCatching { worker.shutdownNow() }
     }
 

@@ -20,6 +20,8 @@ import kotlinx.coroutines.withContext
 object ChannelCapabilityManager {
     private val _capabilities = MutableStateFlow(ChannelCapabilities())
     val capabilities: StateFlow<ChannelCapabilities> = _capabilities.asStateFlow()
+    @Volatile
+    private var lastAutoBootstrapAt: Long = 0L
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
@@ -39,11 +41,35 @@ object ChannelCapabilityManager {
             val shizukuInstalled = ShizukuShellBridge.isInstalled(appCtx)
             val shizukuRunning = ShizukuShellBridge.isBinderAlive()
             val shizukuAuthorized = shizukuRunning && ShizukuShellBridge.hasPermission()
-            val companionEnabled = WaimaiCompanionService.isServiceEnabled(appCtx)
-            val wssGranted = ContextCompat.checkSelfPermission(
+            var companionEnabled = WaimaiCompanionService.isServiceEnabled(appCtx)
+            var wssGranted = ContextCompat.checkSelfPermission(
                 appCtx,
                 Manifest.permission.WRITE_SECURE_SETTINGS
             ) == PackageManager.PERMISSION_GRANTED
+
+            // 具备 Root / 无线 ADB / Shizuku 任一特权通道时，自动静默开启无障碍伴侣并补齐 WRITE_SECURE_SETTINGS，无需用户再手动点「Root一键开启」
+            val bootstrapBackend = when {
+                hasRoot -> ShellBackend.ROOT
+                adbConnected -> ShellBackend.WIRELESS_ADB
+                shizukuRunning && shizukuAuthorized -> ShellBackend.SHIZUKU
+                else -> null
+            }
+            val now = System.currentTimeMillis()
+            if (bootstrapBackend != null && (!companionEnabled || !wssGranted) && (now - lastAutoBootstrapAt > 20_000L)) {
+                lastAutoBootstrapAt = now
+                if (!wssGranted) {
+                    BootRecoveryReceiver.ensureSelfWriteSecureSettings(appCtx, bootstrapBackend)
+                    wssGranted = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.WRITE_SECURE_SETTINGS
+                    ) == PackageManager.PERMISSION_GRANTED
+                }
+                if (!companionEnabled) {
+                    enableCompanionWithBackend(appCtx, bootstrapBackend)
+                    companionEnabled = WaimaiCompanionService.isServiceEnabled(appCtx)
+                }
+            }
+
             val selectedMode = ChannelPreferenceStore.getSelectedMode(appCtx)
             val bootRecover = ChannelPreferenceStore.isBootAutoRecoverEnabled(appCtx)
 
@@ -102,5 +128,24 @@ object ChannelCapabilityManager {
                 else -> null
             }
         }
+    }
+
+    private fun enableCompanionWithBackend(context: Context, backend: ShellBackend) {
+        val comp = WaimaiCompanionService.componentName(context)
+        val cmd = """
+            cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
+            if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
+              next="$comp"
+            else
+              case ":${'$'}cur:" in
+                *":$comp:"*) next="${'$'}cur" ;;
+                *) next="${'$'}cur:$comp" ;;
+              esac
+            fi
+            settings put secure enabled_accessibility_services "${'$'}next"
+            settings put secure accessibility_enabled 1
+        """.trimIndent()
+        PrivilegedShell.runWithBackend(backend, cmd, timeoutMs = 5000L)
+        runCatching { Thread.sleep(260L) }
     }
 }

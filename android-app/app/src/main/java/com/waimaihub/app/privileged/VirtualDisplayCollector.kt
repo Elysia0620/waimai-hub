@@ -104,10 +104,13 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 等待门店页首屏渲染：若 LSPosed 已激活，提前检测到全量 JSON 入库即免划屏秒返回
+                // 等待门店页首屏渲染：若 LSPosed 已激活，提前检测到全量 JSON 入库即免划屏秒返回；同时主动触发一次跨屏抓树
                 var fastLspCaptured = false
-                repeat(6) {
+                repeat(6) { idx ->
                     delay(450L)
+                    if (idx >= 3) {
+                        WaimaiCompanionService.triggerActiveScan(platform)
+                    }
                     if (lsposedActive) {
                         val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
                         if (curCnt >= beforeCount + 8) {
@@ -116,7 +119,7 @@ object VirtualDisplayCollector {
                         }
                     }
                 }
-                // 后台自动翻页，每屏停顿让伴侣稳定提取商品卡片（LSPosed 已直读出全量菜单则跳过划屏）
+                // 后台自动翻页，每屏停顿并主动调用 WaimaiCompanionService.triggerActiveScan 跨屏读取，不依赖系统事件是否触发
                 if (!fastLspCaptured) {
                     repeat(swipePages.coerceIn(1, 5)) {
                         PrivilegedShell.runWithBackend(
@@ -125,6 +128,7 @@ object VirtualDisplayCollector {
                             timeoutMs = 4500L
                         )
                         delay(1150L)
+                        WaimaiCompanionService.triggerActiveScan(platform)
                     }
                 }
 
@@ -213,7 +217,10 @@ object VirtualDisplayCollector {
                 "am start --display $displayId -f 0x10008000 -a android.intent.action.VIEW -d '$safeLink'",
                 timeoutMs = 5000L
             )
-            if (res.isSuccess && !res.output.contains("Error:", ignoreCase = true)) {
+            if (res.isSuccess &&
+                !res.output.contains("Error:", ignoreCase = true) &&
+                !res.output.contains("unable to resolve", ignoreCase = true)
+            ) {
                 Log.i(TAG, "Launched $platform deepLink on display=$displayId")
                 return true
             }

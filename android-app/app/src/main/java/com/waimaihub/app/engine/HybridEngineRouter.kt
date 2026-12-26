@@ -207,8 +207,12 @@ class LocalWebViewEngine(
             }
             return true to snap.dishes
         }
-        pNotes.add("${platformCn(platform)}后台虚拟屏暂未提取到更多菜品（${res.message}），已避开 H5 风控并保留预览菜")
-        return true to cached.previewDishes
+        if (cached.previewDishes.isNotEmpty() || isInRiskCooldown(platform)) {
+            pNotes.add("${platformCn(platform)}后台虚拟屏暂未提取到更多菜品（${res.message}），已避开 H5 风控并保留预览菜")
+            return true to cached.previewDishes
+        }
+        pNotes.add("${platformCn(platform)}虚拟屏未命中菜品，自动尝试低频兜底")
+        return false to emptyList()
     }
 
     fun isInRiskCooldown(platform: String): Boolean {

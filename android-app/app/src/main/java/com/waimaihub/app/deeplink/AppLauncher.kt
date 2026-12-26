@@ -31,6 +31,7 @@ object AppLauncher {
         if (platform == "meituan" && !cleanSid.isNullOrBlank()) {
             val enc = java.net.URLEncoder.encode(cleanSid, "UTF-8")
             add("meituanwaimai://waimai.meituan.com/menu?poi_id_str=$enc")
+            add("imeituan://www.meituan.com/takeout/foods?poi_id_str=$enc")
             add("imeituan://www.meituan.com/waimai/detail?poi_id_str=$enc")
         }
         if (platform == "eleme" && !cleanSid.isNullOrBlank()) {

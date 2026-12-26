@@ -719,10 +719,10 @@ private fun WaimaiHubAppRoot(
         onDispose { ShizukuShellBridge.setStateListener(null) }
     }
 
-    // 切回前台时刷新伴侣状态与五档能力，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店（同时消掉该平台旧的验证横幅）
+    // 切回前台时刷新伴侣状态与五档能力（具备 Root/ADB/Shizuku 时自动静默开启无障碍伴侣），并把官方 App 抄到的报价无缝合流进当前门店
     LaunchedEffect(resumeTick, companionSnapshots) {
-        companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
-        ChannelCapabilityManager.refresh(activity)
+        val refreshedCaps = ChannelCapabilityManager.refresh(activity)
+        companionEnabled = refreshedCaps.companionEnabled || WaimaiCompanionService.isServiceEnabled(activity)
         val curShop = selectedShop
         if (curShop != null && companionSnapshots.isNotEmpty()) {
             val merged = runCatching { localEngine.mergeCompanionIntoCurrentMenu(curShop) }.getOrNull()

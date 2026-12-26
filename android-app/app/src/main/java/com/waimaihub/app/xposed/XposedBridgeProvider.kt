@@ -8,13 +8,26 @@ import android.os.Bundle
 import android.util.Log
 import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.engine.PlatformParsers
+import com.waimaihub.app.model.PlatformDish
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.util.concurrent.Executors
 
 /**
  * Tier 4 本地安全 IPC Provider：
  * 1. 严格校验 callingPackage，仅允许 6 个官方外卖白名单包名及 WaimaiHub 自身调用；
- * 2. 异步复用 PlatformParsers 解析 LSPosed 直读传回的明文 JSON，写入 OfficialAppCompanionStore，
- *    自动带全量杯型 SKU、打包费、满减与神券，零划屏、零风控。
+ * 2. 兼容官方原生 App 直出 JSON 与 H5 桥接 JSON 两种结构，自动适配后复用 PlatformParsers 解析入库。
  */
 class XposedBridgeProvider : ContentProvider() {
 
@@ -34,6 +47,7 @@ class XposedBridgeProvider : ContentProvider() {
             "com.jingdong.pdj"
         )
 
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
         private val worker = Executors.newSingleThreadExecutor()
     }
 
@@ -86,20 +100,23 @@ class XposedBridgeProvider : ContentProvider() {
         when (platform) {
             "meituan" -> {
                 if (kind == "menu") {
-                    val parsed = PlatformParsers.parseMeituanFullMenu(rawJson)
+                    val adapted = adaptNativeMeituanMenuJson(rawJson)
+                    val parsed = PlatformParsers.parseMeituanFullMenu(adapted)
                     if (parsed.dishes.isNotEmpty()) {
                         val name = extractJsonShopName(rawJson).ifBlank { shopHint }
+                        val fr = PlatformParsers.parseFullReductionsFromText(parsed.poiDiscountTexts.joinToString(" "))
+                        val cp = PlatformParsers.parseCouponsFromText(parsed.poiDiscountTexts.joinToString(" "))
                         OfficialAppCompanionStore.recordObservedPage(
                             platform = "meituan",
                             detectedShopName = name.ifBlank { null },
-                            minOrderPrice = null,
-                            baseDeliveryFee = null,
-                            promoTags = listOf("LSPosed直读"),
-                            fullReductions = emptyList(),
-                            coupons = emptyList(),
+                            minOrderPrice = parsed.poiMinOrder,
+                            baseDeliveryFee = parsed.poiShippingFee,
+                            promoTags = (listOf("LSPosed直读") + parsed.poiDiscountTexts.filter { it.length <= 18 }).distinct().take(8),
+                            fullReductions = fr,
+                            coupons = cp,
                             observedDishes = parsed.dishes
                         )
-                        Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes")
+                        Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
                 } else if (kind == "search") {
                     val shops = PlatformParsers.parseMeituanSearch(rawJson)
@@ -119,7 +136,8 @@ class XposedBridgeProvider : ContentProvider() {
             }
             "eleme" -> {
                 if (kind == "menu") {
-                    val parsed = PlatformParsers.parseElemeStoreMenu(rawJson)
+                    val adapted = adaptNativeElemeMenuJson(rawJson)
+                    val parsed = PlatformParsers.parseElemeStoreMenu(adapted)
                     if (parsed.dishes.isNotEmpty()) {
                         val name = extractJsonShopName(rawJson).ifBlank { shopHint }
                         OfficialAppCompanionStore.recordObservedPage(
@@ -132,7 +150,7 @@ class XposedBridgeProvider : ContentProvider() {
                             coupons = emptyList(),
                             observedDishes = parsed.dishes
                         )
-                        Log.i(TAG, "LSPosed ingested Eleme menu: ${parsed.dishes.size} dishes")
+                        Log.i(TAG, "LSPosed ingested Eleme menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
                 } else if (kind == "head") {
                     val head = PlatformParsers.parseElemeStoreHead(rawJson)
@@ -167,7 +185,9 @@ class XposedBridgeProvider : ContentProvider() {
             }
             "jd" -> {
                 if (kind == "menu") {
-                    val dishes = PlatformParsers.parseJdStoreProdList(rawJson)
+                    val dishes = PlatformParsers.parseJdStoreProdList(rawJson).ifEmpty {
+                        parseGenericNativeJdDishes(rawJson)
+                    }
                     if (dishes.isNotEmpty()) {
                         val name = extractJsonShopName(rawJson).ifBlank { shopHint }
                         OfficialAppCompanionStore.recordObservedPage(
@@ -180,7 +200,7 @@ class XposedBridgeProvider : ContentProvider() {
                             coupons = emptyList(),
                             observedDishes = dishes
                         )
-                        Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes")
+                        Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
                     }
                 } else if (kind == "search") {
                     val (shops, _) = PlatformParsers.parseJdSearch(rawJson)
@@ -199,6 +219,135 @@ class XposedBridgeProvider : ContentProvider() {
                 }
             }
         }
+    }
+
+    /**
+     * 将美团原生 App 接口的 food_spu_tags / product_spu_list 适配为 PlatformParsers.parseMeituanFullMenu 识别的 tagResults 结构。
+     */
+    private fun adaptNativeMeituanMenuJson(raw: String): String {
+        if (raw.contains("\"tagResults\"")) return raw
+        return runCatching {
+            val root = json.parseToJsonElement(raw).jsonObject
+            val data = (root["data"] as? JsonObject) ?: root
+            val foodTags = data["food_spu_tags"] as? JsonArray
+            val prodList = data["product_spu_list"] as? JsonArray
+            val poiInfo = data["poi_info"] as? JsonObject
+
+            val tagResults = buildJsonArray {
+                if (foodTags != null) {
+                    for (tEl in foodTags) {
+                        val tObj = tEl as? JsonObject ?: continue
+                        val spus = tObj["spus"] as? JsonArray ?: continue
+                        if (spus.isEmpty()) continue
+                        add(
+                            buildJsonObject {
+                                put("tagName", tObj["name"]?.jsonPrimitive?.contentOrNull ?: "门店商品")
+                                put("spus", spus)
+                            }
+                        )
+                    }
+                } else if (prodList != null && prodList.isNotEmpty()) {
+                    add(
+                        buildJsonObject {
+                            put("tagName", data["tag_name"]?.jsonPrimitive?.contentOrNull ?: "门店商品")
+                            put("spus", prodList)
+                        }
+                    )
+                }
+            }
+            if (tagResults.isEmpty()) return raw
+
+            val wrapped = buildJsonObject {
+                put("tagResults", tagResults)
+                if (poiInfo != null) {
+                    put("poiInfo", poiInfo)
+                }
+            }
+            wrapped.toString()
+        }.getOrDefault(raw)
+    }
+
+    /**
+     * 将饿了么原生 App 可能直接解包后的 itemGroups 适配为 PlatformParsers.parseElemeStoreMenu 识别的结构。
+     */
+    private fun adaptNativeElemeMenuJson(raw: String): String {
+        if (raw.contains("\"resultMap\"") && raw.contains("\"menu\"")) return raw
+        return runCatching {
+            val root = json.parseToJsonElement(raw).jsonObject
+            val itemGroups: JsonArray? = (root["itemGroups"] as? JsonArray)
+                ?: ((root["menu"] as? JsonObject)?.get("itemGroups") as? JsonArray)
+                ?: ((root["data"] as? JsonObject)?.get("menu") as? JsonObject)?.get("itemGroups") as? JsonArray
+                ?: ((root["data"] as? JsonObject)?.get("itemGroups") as? JsonArray)
+            if (itemGroups == null || itemGroups.isEmpty()) return raw
+            buildJsonObject {
+                put(
+                    "data",
+                    buildJsonObject {
+                        put(
+                            "resultMap",
+                            buildJsonObject {
+                                put(
+                                    "menu",
+                                    buildJsonObject {
+                                        put("itemGroups", itemGroups)
+                                    }
+                                )
+                            }
+                        )
+                    }
+                )
+            }.toString()
+        }.getOrDefault(raw)
+    }
+
+    /**
+     * 兜底解析京东原生 App 门店商品 JSON（兼容非数组 body 或 searchResultVOList）。
+     */
+    private fun parseGenericNativeJdDishes(raw: String): List<PlatformDish> {
+        return runCatching {
+            val root = json.parseToJsonElement(raw)
+            val out = mutableListOf<PlatformDish>()
+            val seen = mutableSetOf<String>()
+            fun walk(el: JsonElement, depth: Int) {
+                if (depth > 8 || out.size >= 240) return
+                when (el) {
+                    is JsonArray -> el.forEach { walk(it, depth + 1) }
+                    is JsonObject -> {
+                        val name = el["skuName"]?.jsonPrimitive?.contentOrNull?.trim()
+                        val skuId = el["skuId"]?.jsonPrimitive?.contentOrNull?.trim()
+                        if (!name.isNullOrBlank() && !skuId.isNullOrBlank() && seen.add(skuId)) {
+                            val priceStr = el["realTimePrice"]?.jsonPrimitive?.contentOrNull
+                                ?: el["handPrice"]?.jsonPrimitive?.contentOrNull
+                                ?: el["jdPrice"]?.jsonPrimitive?.contentOrNull
+                                ?: el["price"]?.jsonPrimitive?.contentOrNull
+                            val price = priceStr?.toDoubleOrNull()
+                                ?: el["realTimePrice"]?.jsonPrimitive?.doubleOrNull
+                                ?: el["price"]?.jsonPrimitive?.doubleOrNull
+                                ?: 0.0
+                            if (price > 0.0) {
+                                out.add(
+                                    PlatformDish(
+                                        platform = "jd",
+                                        skuId = skuId,
+                                        name = name,
+                                        category = "门店商品",
+                                        price = price,
+                                        originalPrice = price,
+                                        packageFee = 1.0,
+                                        inStock = true,
+                                        specLabel = PlatformParsers.extractSpecLabel(name)
+                                    )
+                                )
+                            }
+                        }
+                        el.values.forEach { walk(it, depth + 1) }
+                    }
+                    is JsonPrimitive -> Unit
+                }
+            }
+            walk(root, 0)
+            out
+        }.getOrDefault(emptyList())
     }
 
     private fun extractJsonShopName(raw: String): String {
