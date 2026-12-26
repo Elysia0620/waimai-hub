@@ -55,6 +55,7 @@ import com.waimaihub.app.model.AiAlignConfig
 import com.waimaihub.app.model.PlatformAuthState
 import com.waimaihub.app.model.PlatformStageStatus
 import com.waimaihub.app.model.ShopSearchResponse
+import com.waimaihub.app.privileged.ChannelCapabilities
 import com.waimaihub.app.ui.components.CompanionStatusCard
 import com.waimaihub.app.ui.components.EmptyGuideCard
 import com.waimaihub.app.ui.components.PlatformAuthBar
@@ -76,6 +77,7 @@ fun HomeSearchScreen(
     locationName: String,
     locating: Boolean,
     aiConfig: AiAlignConfig,
+    channelCaps: ChannelCapabilities,
     authStates: Map<String, PlatformAuthState>,
     enabledPlatforms: Set<String>,
     companionEnabled: Boolean,
@@ -88,6 +90,7 @@ fun HomeSearchScreen(
     onKeywordChange: (String) -> Unit,
     onSearch: (String) -> Unit,
     onRefreshLocation: () -> Unit,
+    onOpenChannelCenter: () -> Unit,
     onOpenAiSettings: () -> Unit,
     onOpenEngineSettings: () -> Unit,
     onOpenPlatform: (String) -> Unit,
@@ -167,6 +170,24 @@ fun HomeSearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val tierElevated = channelCaps.effectiveTier.level >= 1
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable(onClick = onOpenChannelCenter),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (tierElevated) WaimaiColors.DealGreenSoft else WaimaiColors.SurfaceSubtle,
+                            border = if (tierElevated) BorderStroke(0.6.dp, WaimaiColors.DealGreenBorder) else null
+                        ) {
+                            Text(
+                                text = channelCaps.effectiveTier.shortBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (tierElevated) WaimaiColors.DealGreenDark else WaimaiColors.TextSecondary,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+
                         Surface(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))

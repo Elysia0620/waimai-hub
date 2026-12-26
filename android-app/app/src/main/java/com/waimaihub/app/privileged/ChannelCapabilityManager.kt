@@ -1,0 +1,106 @@
+package com.waimaihub.app.privileged
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.waimaihub.app.companion.WaimaiCompanionService
+import com.waimaihub.app.xposed.XposedStatusBridge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+
+/**
+ * 五档权限自动检测与通道择优中枢：
+ * 自动模式按 Tier 4 (LSPosed) > Tier 3 (单 Root 虚拟屏) > Tier 2 (内置无线 ADB 虚拟屏) > Tier 1 (Shizuku 虚拟屏) > Tier 0 (WebView 兜底) 择优；
+ * 同时支持用户在设置页手动锁定任意档位。
+ */
+object ChannelCapabilityManager {
+    private val _capabilities = MutableStateFlow(ChannelCapabilities())
+    val capabilities: StateFlow<ChannelCapabilities> = _capabilities.asStateFlow()
+
+    fun init(context: Context) {
+        val appCtx = context.applicationContext
+        WirelessAdbManager.init(appCtx)
+        ShizukuShellBridge.init(appCtx)
+    }
+
+    suspend fun refresh(context: Context, forceRootProbe: Boolean = false): ChannelCapabilities {
+        val appCtx = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            val (hasRoot, rootInfo) = PrivilegedShell.detectRoot(forceRefresh = forceRootProbe)
+            val lsposedActive = XposedStatusBridge.isModuleActive()
+            val lsposedLastPushAt = XposedStatusBridge.lastPushTimestampMs()
+            val adbPaired = WirelessAdbManager.hasSavedIdentity(appCtx)
+            val adbConnected = WirelessAdbManager.isConnected()
+            val adbEndpoint = WirelessAdbManager.connectedEndpoint()
+            val shizukuInstalled = ShizukuShellBridge.isInstalled(appCtx)
+            val shizukuRunning = ShizukuShellBridge.isBinderAlive()
+            val shizukuAuthorized = shizukuRunning && ShizukuShellBridge.hasPermission()
+            val companionEnabled = WaimaiCompanionService.isServiceEnabled(appCtx)
+            val wssGranted = ContextCompat.checkSelfPermission(
+                appCtx,
+                Manifest.permission.WRITE_SECURE_SETTINGS
+            ) == PackageManager.PERMISSION_GRANTED
+            val selectedMode = ChannelPreferenceStore.getSelectedMode(appCtx)
+            val bootRecover = ChannelPreferenceStore.isBootAutoRecoverEnabled(appCtx)
+
+            val draft = ChannelCapabilities(
+                hasRoot = hasRoot,
+                rootInfo = rootInfo,
+                lsposedActive = lsposedActive,
+                lsposedLastPushAt = lsposedLastPushAt,
+                wirelessAdbPaired = adbPaired,
+                wirelessAdbConnected = adbConnected,
+                wirelessAdbEndpoint = adbEndpoint,
+                shizukuInstalled = shizukuInstalled,
+                shizukuRunning = shizukuRunning,
+                shizukuAuthorized = shizukuAuthorized,
+                companionEnabled = companionEnabled,
+                writeSecureSettingsGranted = wssGranted,
+                selectedMode = selectedMode,
+                bootAutoRecover = bootRecover
+            )
+            val effective = resolveEffectiveTier(draft)
+            val finalCaps = draft.copy(effectiveTier = effective)
+            _capabilities.value = finalCaps
+            finalCaps
+        }
+    }
+
+    fun resolveEffectiveTier(caps: ChannelCapabilities): ChannelTier {
+        if (caps.selectedMode != ChannelCapabilities.MODE_AUTO) {
+            val locked = ChannelTier.fromId(caps.selectedMode)
+            if (locked != null && caps.isTierReady(locked)) {
+                return locked
+            }
+        }
+        return when {
+            caps.lsposedActive -> ChannelTier.TIER4_LSPOSED
+            caps.hasRoot -> ChannelTier.TIER3_ROOT_VD
+            caps.wirelessAdbConnected -> ChannelTier.TIER2_WIRELESS_ADB
+            caps.shizukuRunning && caps.shizukuAuthorized -> ChannelTier.TIER1_SHIZUKU
+            else -> ChannelTier.TIER0_WEBVIEW
+        }
+    }
+
+    /**
+     * 解析当前用于执行后台虚拟屏任务的特权 Shell 后端（单 Root / 内置无线 ADB / Shizuku 共享）。
+     */
+    fun resolvePreferredShellBackend(caps: ChannelCapabilities = _capabilities.value): ShellBackend? {
+        return when (caps.selectedMode) {
+            ChannelTier.TIER3_ROOT_VD.id -> if (caps.hasRoot) ShellBackend.ROOT else null
+            ChannelTier.TIER2_WIRELESS_ADB.id -> if (caps.wirelessAdbConnected) ShellBackend.WIRELESS_ADB else null
+            ChannelTier.TIER1_SHIZUKU.id -> if (caps.shizukuRunning && caps.shizukuAuthorized) ShellBackend.SHIZUKU else null
+            ChannelTier.TIER0_WEBVIEW.id -> null
+            else -> when {
+                caps.hasRoot -> ShellBackend.ROOT
+                caps.wirelessAdbConnected -> ShellBackend.WIRELESS_ADB
+                caps.shizukuRunning && caps.shizukuAuthorized -> ShellBackend.SHIZUKU
+                else -> null
+            }
+        }
+    }
+}

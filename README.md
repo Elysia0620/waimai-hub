@@ -8,8 +8,13 @@
 
 ## 核心特性
 
-- **模式 A · 低频隐身 WebView（零额外权限 / 免 Root）**：内置三平台离屏 WebView，采用 `WebViewCompat.createWebMessageChannel` 私有 `MessagePort` 信道（无全局明文 `JavascriptInterface`）、Release 关闭 WebView 调试、美团进店按需懒加载、30 分钟本地磁盘持久化缓存与平台独立开关，最大程度降低风控触发率；所有登录态与缓存均仅留存在本机沙盒。
-- **模式 B · 官方 App 定向伴侣抄价（可选，0 H5 风控）**：可选白名单 `AccessibilityService` 严格限定仅监听官方外卖 App（绝不监听微信、支付宝、输入法或其他软件，无悬浮窗/存储权限）；逛官方 App 滑看 1-2 屏自动同步菜品与满减，或在 H5 触发滑块时点「官方App抄价」一键接力，切回自动合流比价（支持 Root 一键开启或系统无障碍手动开启）。
+- **五档权限自动检测与择优（单 APK 全兼容，支持手动锁定）**：
+  - `Tier 4 · LSPosed 旗舰直读`：内嵌标准 Xposed 模块（`xposedscope` 严格限定美团/饿了么/淘宝/京东 6 包名），0 划屏直读官方 App 门店与全量菜单明文 JSON，经本地白名单 `ContentProvider` 推送；
+  - `Tier 3 · 单 Root 后台虚拟屏`：`su` 后台离屏启动门店并自动翻页抄价，主屏全程停留在 WaimaiHub 不打断；
+  - `Tier 2 · 内置无线调试 ADB`：免 Root、免装 Shizuku，内置 `libadb-android` + `Conscrypt` + `AdbMdns`，App 内输入 6 位配对码一次配对本地密钥直连后台虚拟屏；
+  - `Tier 1 · Shizuku 虚拟屏`：免 Root 并行备选通道，随仓附 `scripts/adb-activate.ps1` / `.sh` 一键授权 `WRITE_SECURE_SETTINGS` 并开启伴侣；
+  - `Tier 0 · 零权限隐身兜底`：低频隐身 WebView + 30 分钟本地磁盘缓存 + 无障碍手动伴侣，普通手机即装即用。
+- **开机自动恢复 ADB（`BOOT_COMPLETED`）**：Root 设备开机静默拉起本地 `adbd:5555` 并保活伴侣；无 Root 设备借助 `WRITE_SECURE_SETTINGS` 尝试自动开启无线调试并静默重连，受系统限制时发送一键直达通知。
 - **跨平台门店与菜品对齐**：流式并发搜店与 0ms 菜单秒开，支持杯型/规格识别与手动微调分店绑定；可选接入兼容 OpenAI 格式的大模型 API（如 DeepSeek）辅助后台静默精排。
 - **真实到手价核算**：综合计算商品价、打包费、配送费、满减门槛、红包神券与逐品单价对照表，并自动给出「再凑 X 元省 Y 元」的凑单策略。
 - **云端免配置出包**：集成 GitHub Actions 工作流，Fork 后即可自动签名构建 Release APK 并随 `v*` 标签自动发布 GitHub Release。

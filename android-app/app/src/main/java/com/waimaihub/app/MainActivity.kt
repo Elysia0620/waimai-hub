@@ -85,6 +85,13 @@ import com.waimaihub.app.model.PlatformStageStatus
 import com.waimaihub.app.model.SelectedCartItem
 import com.waimaihub.app.model.ShopSearchResponse
 import com.waimaihub.app.model.UnifiedMenuItem
+import com.waimaihub.app.privileged.ChannelCapabilityManager
+import com.waimaihub.app.privileged.ChannelPreferenceStore
+import com.waimaihub.app.privileged.ChannelTier
+import com.waimaihub.app.privileged.ShizukuShellBridge
+import com.waimaihub.app.privileged.VirtualDisplayCollector
+import com.waimaihub.app.privileged.WirelessAdbManager
+import com.waimaihub.app.ui.components.ChannelCenterDialog
 import com.waimaihub.app.ui.components.DeepSeekSettingsDialog
 import com.waimaihub.app.ui.components.EngineSettingsDialog
 import com.waimaihub.app.ui.components.QuoteResultOverlay
@@ -95,6 +102,7 @@ import com.waimaihub.app.ui.theme.PlatformBrands
 import com.waimaihub.app.ui.theme.WaimaiColors
 import com.waimaihub.app.ui.theme.WaimaiHubTheme
 import com.waimaihub.app.webview.OffscreenWebViewPool
+import com.waimaihub.app.xposed.XposedStatusBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -149,6 +157,8 @@ class MainActivity : ComponentActivity() {
         }
 
         OfficialAppCompanionStore.init(applicationContext)
+        XposedStatusBridge.init(applicationContext)
+        ChannelCapabilityManager.init(applicationContext)
         webViewPool = OffscreenWebViewPool(applicationContext)
         deepSeekAligner = DeepSeekAligner(applicationContext)
         localEngine = LocalWebViewEngine(webViewPool, deepSeekAligner)
@@ -373,6 +383,7 @@ private fun WaimaiHubAppRoot(
         mutableStateOf(parsed.ifEmpty { setOf("meituan", "eleme", "jd") })
     }
     var companionEnabled by remember { mutableStateOf(WaimaiCompanionService.isServiceEnabled(activity)) }
+    val channelCaps by ChannelCapabilityManager.capabilities.collectAsState()
     val companionSnapshots by OfficialAppCompanionStore.snapshots.collectAsState()
     val companionShops = remember(companionSnapshots) { OfficialAppCompanionStore.buildAggregatedShops() }
     var pcUrlState by remember { mutableStateOf(initialPcUrl) }
@@ -409,6 +420,7 @@ private fun WaimaiHubAppRoot(
 
     // 弹窗与前台 WebView 验证浮层状态
     var showEngineSettings by remember { mutableStateOf(false) }
+    var showChannelCenter by remember { mutableStateOf(false) }
     var showAiSettings by remember { mutableStateOf(false) }
     var adjustingShop by remember { mutableStateOf<AggregatedShop?>(null) }
     var activeWebViewPlatform by remember { mutableStateOf<String?>(null) }
@@ -481,12 +493,36 @@ private fun WaimaiHubAppRoot(
         val targetName = shop?.displayName?.ifBlank { keyword } ?: keyword
         val cand = shop?.platforms?.get(platform)
         scope.launch {
+            val caps = ChannelCapabilityManager.refresh(activity)
+            val vdBackend = ChannelCapabilityManager.resolvePreferredShellBackend(caps)
+            // Tier 3 (单Root) / Tier 2 (内置无线ADB) / Tier 1 (Shizuku)：优先在后台虚拟屏自动翻页抄价，主屏全程留在 WaimaiHub
+            if (caps.effectiveTier != ChannelTier.TIER4_LSPOSED && vdBackend != null && shop != null) {
+                Toast.makeText(
+                    activity,
+                    "正在通过 ${caps.effectiveTier.shortBadge} 后台虚拟屏自动采集，主屏不受干扰...",
+                    Toast.LENGTH_SHORT
+                ).show()
+                val res = VirtualDisplayCollector.collectShopInBackground(
+                    context = activity,
+                    backend = vdBackend,
+                    platform = platform,
+                    shopName = targetName,
+                    shopId = cand?.shopId,
+                    deepLink = cand?.deepLink
+                )
+                Toast.makeText(activity, res.message, Toast.LENGTH_LONG).show()
+                if (res.success) return@launch
+            }
+
             if (!WaimaiCompanionService.isServiceEnabled(activity)) {
                 val rootOk = withContext(Dispatchers.IO) { WaimaiCompanionService.tryEnableViaRoot(activity) }
                 companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
                 if (!rootOk) {
                     Toast.makeText(activity, "提示：请先开启「官方 App 伴侣」以便滑看后自动同步价格", Toast.LENGTH_LONG).show()
                 }
+            }
+            if (caps.effectiveTier == ChannelTier.TIER4_LSPOSED) {
+                Toast.makeText(activity, "Tier 4 LSPosed 直读已就绪：进店 1 秒自动回传全量菜单（无需划屏）", Toast.LENGTH_SHORT).show()
             }
             OfficialAppCompanionStore.setActiveRelay(platform, targetName, cand?.shopId)
             AppLauncher.launchOfficialAppForRelay(
@@ -670,9 +706,23 @@ private fun WaimaiHubAppRoot(
         Toast.makeText(activity, tip, Toast.LENGTH_SHORT).show()
     }
 
-    // 切回前台时刷新伴侣状态，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店（同时消掉该平台旧的验证横幅）
+    // 监听 Shizuku 授权回调并刷新五档通道状态
+    DisposableEffect(Unit) {
+        ShizukuShellBridge.setStateListener {
+            scope.launch {
+                if (ShizukuShellBridge.hasPermission()) {
+                    withContext(Dispatchers.IO) { ShizukuShellBridge.bootstrapAfterAuthorized(activity) }
+                }
+                ChannelCapabilityManager.refresh(activity)
+            }
+        }
+        onDispose { ShizukuShellBridge.setStateListener(null) }
+    }
+
+    // 切回前台时刷新伴侣状态与五档能力，并把刚刚在官方美团/饿了么/京东 App 滑看抄到的报价无缝合流进当前门店（同时消掉该平台旧的验证横幅）
     LaunchedEffect(resumeTick, companionSnapshots) {
         companionEnabled = WaimaiCompanionService.isServiceEnabled(activity)
+        ChannelCapabilityManager.refresh(activity)
         val curShop = selectedShop
         if (curShop != null && companionSnapshots.isNotEmpty()) {
             val merged = runCatching { localEngine.mergeCompanionIntoCurrentMenu(curShop) }.getOrNull()
@@ -756,6 +806,7 @@ private fun WaimaiHubAppRoot(
                     locationName = location.address,
                     locating = locating,
                     aiConfig = aiConfig,
+                    channelCaps = channelCaps,
                     authStates = authStates,
                     enabledPlatforms = enabledPlatforms,
                     companionEnabled = companionEnabled,
@@ -768,6 +819,7 @@ private fun WaimaiHubAppRoot(
                     onKeywordChange = { keyword = it },
                     onSearch = { triggerSearch(it) },
                     onRefreshLocation = onRefreshLocation,
+                    onOpenChannelCenter = { showChannelCenter = true },
                     onOpenAiSettings = { showAiSettings = true },
                     onOpenEngineSettings = { showEngineSettings = true },
                     onOpenPlatform = { openPlatformOverlay(it) },
@@ -969,9 +1021,14 @@ private fun WaimaiHubAppRoot(
             EngineSettingsDialog(
                 initialUsePc = !router.preferLocal,
                 initialPcUrl = pcUrlState,
+                activeTierLabel = channelCaps.effectiveTier.title,
                 diskCacheCount = localEngine.getDiskCacheCount(),
                 companionEnabled = companionEnabled,
                 companionShopCount = companionShops.size,
+                onOpenChannelCenter = {
+                    showEngineSettings = false
+                    showChannelCenter = true
+                },
                 onClearDiskCache = {
                     localEngine.clearAllDiskCache()
                     Toast.makeText(activity, "已清空 30 分钟本地磁盘缓存", Toast.LENGTH_SHORT).show()
@@ -1010,6 +1067,41 @@ private fun WaimaiHubAppRoot(
                     showAiSettings = false
                     Toast.makeText(activity, if (saved.isReady) "AI 对齐配置已保存生效" else "已关闭 AI 对齐", Toast.LENGTH_SHORT).show()
                 }
+            )
+        }
+
+        // v1.3.0 五档权限自动检测与通道中心弹窗
+        if (showChannelCenter) {
+            ChannelCenterDialog(
+                caps = channelCaps,
+                onSelectMode = { mode ->
+                    ChannelPreferenceStore.setSelectedMode(activity, mode)
+                    scope.launch { ChannelCapabilityManager.refresh(activity) }
+                },
+                onToggleBootRecover = { enabled ->
+                    ChannelPreferenceStore.setBootAutoRecoverEnabled(activity, enabled)
+                    scope.launch { ChannelCapabilityManager.refresh(activity) }
+                },
+                onRefreshCaps = {
+                    scope.launch {
+                        ChannelCapabilityManager.refresh(activity, forceRootProbe = true)
+                        Toast.makeText(activity, "已刷新五档通道状态", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onPairWirelessAdb = { code, port ->
+                    WirelessAdbManager.pairAndConnect(activity, pairingCode = code, pairingPort = port)
+                },
+                onConnectWirelessAdb = {
+                    WirelessAdbManager.autoConnect(activity)
+                },
+                onRequestShizuku = {
+                    val ok = ShizukuShellBridge.requestPermission()
+                    if (!ok) {
+                        Toast.makeText(activity, "未检测到运行中的 Shizuku 服务，请先启动 Shizuku", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onEnableCompanionRoot = { enableCompanionViaRoot() },
+                onDismiss = { showChannelCenter = false }
             )
         }
     }

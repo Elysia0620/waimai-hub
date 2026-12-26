@@ -642,9 +642,11 @@ private fun CostRow(
 fun EngineSettingsDialog(
     initialUsePc: Boolean,
     initialPcUrl: String,
+    activeTierLabel: String = "",
     diskCacheCount: Int = 0,
     companionEnabled: Boolean = false,
     companionShopCount: Int = 0,
+    onOpenChannelCenter: () -> Unit = {},
     onClearDiskCache: () -> Unit = {},
     onEnableCompanionRoot: () -> Unit = {},
     onOpenCompanionSettings: () -> Unit = {},
@@ -666,6 +668,35 @@ fun EngineSettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // v1.3.0 五档权限自动检测与通道中心入口
+                if (activeTierLabel.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = WaimaiColors.DealGreenSoft,
+                        border = BorderStroke(0.7.dp, WaimaiColors.DealGreenBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("五档采集通道（当前：$activeTierLabel）", style = MaterialTheme.typography.titleSmall, color = WaimaiColors.DealGreenDark)
+                            Text(
+                                text = "支持 LSPosed 旗舰直读、单 Root / 内置无线 ADB / Shizuku 后台虚拟屏与开机自恢复。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = WaimaiColors.TextSecondary
+                            )
+                            Button(
+                                onClick = onOpenChannelCenter,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = WaimaiColors.DealGreen),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("打开五档通道与无线调试配对", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+
                 // 模式 A：30 分钟磁盘缓存
                 Surface(shape = RoundedCornerShape(12.dp), color = WaimaiColors.BgCanvas) {
                     Column(

@@ -5,10 +5,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.waimaihub.app.engine.PlatformParsers
 import com.waimaihub.app.model.PlatformDish
 import java.security.MessageDigest
@@ -124,9 +126,9 @@ class WaimaiCompanionService : AccessibilityService() {
         if (now - lastScanAt < 420L) return
         lastScanAt = now
 
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
-        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1200)
-        val screenWidth = resources.displayMetrics.widthPixels.coerceAtLeast(720)
+        val (root, winWidth, winHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return
+        val screenWidth = winWidth.coerceAtLeast(720)
+        val screenHeight = winHeight.coerceAtLeast(1200)
         val nodes = ArrayList<TextNode>(180)
         try {
             collectVisibleTexts(root, 0, nodes)
@@ -144,6 +146,51 @@ class WaimaiCompanionService : AccessibilityService() {
                 Log.w(TAG, "parseAndRecord error: ${it.message}")
             }
         }
+    }
+
+    /**
+     * API 30+ 跨屏窗口解析：优先从后台虚拟屏（displayId > 0）提取目标外卖 App 的 AccessibilityWindowInfo，
+     * 其次匹配主屏窗口，确保主屏停留在 WaimaiHub 时仍可静默读取后台虚拟屏内容。
+     */
+    private fun resolveTargetRootAcrossDisplays(pkg: String): Triple<AccessibilityNodeInfo, Int, Int>? {
+        val defaultW = resources.displayMetrics.widthPixels.coerceAtLeast(720)
+        val defaultH = resources.displayMetrics.heightPixels.coerceAtLeast(1200)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val allDisplays = runCatching { windowsOnAllDisplays }.getOrNull()
+            if (allDisplays != null && allDisplays.size() > 0) {
+                var mainMatch: Triple<AccessibilityNodeInfo, Int, Int>? = null
+                for (idx in 0 until allDisplays.size()) {
+                    val displayId = allDisplays.keyAt(idx)
+                    val winList = allDisplays.valueAt(idx) ?: continue
+                    for (win in winList) {
+                        if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                        val winRoot = runCatching { win.root }.getOrNull() ?: continue
+                        val rootPkg = winRoot.packageName?.toString()
+                        if (rootPkg == pkg) {
+                            val rect = Rect()
+                            win.getBoundsInScreen(rect)
+                            val w = if (rect.width() >= 400) rect.width() else defaultW
+                            val h = if (rect.height() >= 600) rect.height() else defaultH
+                            if (displayId > 0) {
+                                mainMatch?.first?.let { runCatching { it.recycle() } }
+                                return Triple(winRoot, w, h)
+                            } else if (mainMatch == null) {
+                                mainMatch = Triple(winRoot, w, h)
+                            } else {
+                                runCatching { winRoot.recycle() }
+                            }
+                        } else {
+                            runCatching { winRoot.recycle() }
+                        }
+                    }
+                }
+                if (mainMatch != null) return mainMatch
+            }
+        }
+
+        val fallback = runCatching { rootInActiveWindow }.getOrNull() ?: return null
+        return Triple(fallback, defaultW, defaultH)
     }
 
     override fun onInterrupt() {

@@ -1,9 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission
+        android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
 
     <queries>
         <package android:name="com.sankuai.meituan.takeoutnew" />
@@ -12,6 +19,7 @@
         <package android:name="com.taobao.taobao" />
         <package android:name="com.jingdong.app.mall" />
         <package android:name="com.jingdong.pdj" />
+        <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
     <application
@@ -43,5 +51,48 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/waimai_companion_accessibility" />
         </service>
+
+        <!-- Tier 4: 内嵌标准 Xposed/LSPosed 协议直读模块元数据（仅限 6 个官方外卖 App 作用域） -->
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="WaimaiHub 官方外卖协议直读（仅作用域内 6 个外卖 App，0 风控同步门店与全量菜单）" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="82" />
+        <meta-data
+            android:name="xposedscope"
+            android:resource="@array/xposed_scope" />
+
+        <!-- Tier 4: 本地安全 IPC Provider（仅接受 6 个官方外卖白名单包名及自身调用） -->
+        <provider
+            android:name=".xposed.XposedBridgeProvider"
+            android:authorities="${applicationId}.xposed.bridge"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false" />
+
+        <!-- Tier 1: Shizuku 官方 Provider -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- 开机自动拉起 ADB / 保活伴侣接收器 -->
+        <receiver
+            android:name=".privileged.BootRecoveryReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
