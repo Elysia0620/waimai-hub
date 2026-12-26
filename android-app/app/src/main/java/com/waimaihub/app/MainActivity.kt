@@ -600,6 +600,8 @@ private fun WaimaiHubAppRoot(
             when {
                 !pendingUrl.isNullOrBlank() && !alreadyBlocked -> webViewPool.navigate(platform, pendingUrl)
                 curUrl.isBlank() || curUrl == "about:blank" -> webViewPool.navigate(platform, platformHomeUrl(platform))
+                platform == "meituan" && !alreadyBlocked && curUrl.contains("/waimai/mindex/menu") ->
+                    webViewPool.navigate(platform, platformHomeUrl(platform))
             }
         }
     }
@@ -820,6 +822,10 @@ private fun WaimaiHubAppRoot(
                                 menuNotes = resp.notes
                                 cartQty = remapCartQty(prev, resp.items, cartQty)
                                 incompleteMeituanTags = localEngine.getIncompleteMeituanTags(mtSid)
+                                val mtCount = resp.items.count { it.platformDishes.containsKey("meituan") }
+                                menuStages = menuStages + (
+                                    "meituan" to PlatformStageStatus("meituan", "${mtCount}道", done = true, isWarning = false, count = mtCount)
+                                    )
                             }
                             authStates = localEngine.getPlatformAuthStates()
                             loadingCategoryName = null

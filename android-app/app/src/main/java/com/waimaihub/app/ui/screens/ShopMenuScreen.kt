@@ -178,10 +178,14 @@ fun ShopMenuScreen(
         }
     }
 
-    // 提炼需验证/登录的单条最关键提醒（绝不把 4 行日志堆在菜单上方）
+    // 提炼需验证/登录的单条最关键提醒（严格排除「低风控」「0风控」等正向提示，绝不误弹报错横幅）
     val verifyActionNote = remember(menuNotes) {
         menuNotes.firstOrNull { n ->
-            n.contains("滑块验证") || n.contains("尚未登录") || n.contains("风控") || n.contains("601")
+            val isPositive = n.contains("低风控") || n.contains("0风控") || n.contains("零风控") || n.contains("防风控")
+            !isPositive && (
+                n.contains("滑块验证") || n.contains("尚未登录") || n.contains("需要安全") ||
+                    n.contains("触发安全") || n.contains("触发限流") || n.contains("601") || n.contains("冷却")
+                )
         }
     }
 

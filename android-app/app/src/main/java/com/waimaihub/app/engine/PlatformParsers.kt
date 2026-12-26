@@ -1098,7 +1098,7 @@ object PlatformParsers {
 
         val distinctDishes = dishes.distinctBy { "${it.skuId}_${it.name}_${it.price}" }
         val summaryNote = if (isLazy && incompleteTags.isNotEmpty()) {
-            "美团低风控首屏：${distinctDishes.size} 项（0 额外脚本请求；可点左侧分类按需补拉其余 ${incompleteTags.size} 个分类）"
+            "美团首屏已加载 ${distinctDishes.size} 项（可点左侧分类按需补拉其余 ${incompleteTags.size} 个分类）"
         } else {
             "美团整店菜单：${catNames.size} 个分类，${spuMap.size} 款商品，展开杯型后 ${distinctDishes.size} 个规格项"
         }

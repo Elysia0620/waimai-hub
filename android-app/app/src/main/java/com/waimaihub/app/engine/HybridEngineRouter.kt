@@ -121,11 +121,12 @@ class LocalWebViewEngine(
         cKey: String,
         notes: MutableList<String>
     ): List<PlatformDish> {
-        if (shopName.isBlank()) return baseDishes
-        val snap = OfficialAppCompanionStore.findMatchingShop(platform, shopName) ?: return baseDishes
-        if (snap.dishes.isEmpty()) return baseDishes
+        val safeCopy = baseDishes.toList()
+        if (shopName.isBlank()) return safeCopy
+        val snap = OfficialAppCompanionStore.findMatchingShop(platform, shopName) ?: return safeCopy
+        if (snap.dishes.isEmpty()) return safeCopy
         val merged = LinkedHashMap<String, PlatformDish>()
-        baseDishes.forEach { d -> merged["${d.name.trim().lowercase()}_${d.specLabel}"] = d }
+        safeCopy.forEach { d -> merged["${d.name.trim().lowercase()}_${d.specLabel}"] = d }
         var added = 0
         snap.dishes.forEach { d ->
             val k = "${d.name.trim().lowercase()}_${d.specLabel}"
@@ -1112,8 +1113,10 @@ class LocalWebViewEngine(
                     }
                     if (!sid.startsWith("cmp_")) {
                         val mergedMt = mergeCompanionIntoPlatformDishes("meituan", mtShopName, mtList, cKey, pNotes)
-                        mtList.clear()
-                        mtList.addAll(mergedMt)
+                        if (mergedMt !== mtList) {
+                            mtList.clear()
+                            mtList.addAll(mergedMt)
+                        }
                     }
                     if (mtList.isNotEmpty()) liveMenus["meituan"] = mtList.toList()
                     liveNotes["meituan"] = pNotes.toList()
@@ -1249,8 +1252,10 @@ class LocalWebViewEngine(
                     }
                     if (!sid.startsWith("cmp_")) {
                         val mergedEle = mergeCompanionIntoPlatformDishes("eleme", eleShopName, eleList, cKey, pNotes)
-                        eleList.clear()
-                        eleList.addAll(mergedEle)
+                        if (mergedEle !== eleList) {
+                            eleList.clear()
+                            eleList.addAll(mergedEle)
+                        }
                     }
                     if (eleList.isNotEmpty()) liveMenus["eleme"] = eleList.toList()
                     liveNotes["eleme"] = pNotes.toList()

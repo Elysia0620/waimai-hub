@@ -1263,21 +1263,18 @@ fun CompanionStatusCard(
                     ) {
                         Text("Root 一键开启", style = MaterialTheme.typography.labelMedium)
                     }
-                    Surface(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(onClick = onOpenSettings),
+                    Button(
+                        onClick = onOpenSettings,
+                        modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
-                        color = WaimaiColors.SurfaceSubtle,
-                        border = BorderStroke(0.8.dp, WaimaiColors.BorderStrong)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = WaimaiColors.SurfaceSubtle,
+                            contentColor = WaimaiColors.TextPrimary
+                        ),
+                        border = BorderStroke(0.8.dp, WaimaiColors.BorderStrong),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
                     ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("系统设置开启", style = MaterialTheme.typography.labelMedium, color = WaimaiColors.TextPrimary)
-                        }
+                        Text("系统设置开启", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             } else if (companionShops.isEmpty()) {
