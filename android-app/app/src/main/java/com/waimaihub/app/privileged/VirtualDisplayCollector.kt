@@ -41,7 +41,8 @@ object VirtualDisplayCollector {
         shopName: String,
         shopId: String? = null,
         deepLink: String? = null,
-        swipePages: Int = 3
+        swipePages: Int = 3,
+        lsposedActive: Boolean = false
     ): VirtualDisplayCollectResult = collectMutex.withLock {
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
@@ -103,16 +104,28 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 等待门店页首屏渲染并让伴侣先抄一屏
-                delay(2400L)
-                // 后台自动翻页 3 屏，每屏停顿让伴侣稳定提取商品卡片
-                repeat(swipePages.coerceIn(1, 5)) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "input -d $displayId swipe 540 1760 540 760 320",
-                        timeoutMs = 4500L
-                    )
-                    delay(1150L)
+                // 等待门店页首屏渲染：若 LSPosed 已激活，提前检测到全量 JSON 入库即免划屏秒返回
+                var fastLspCaptured = false
+                repeat(6) {
+                    delay(450L)
+                    if (lsposedActive) {
+                        val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
+                        if (curCnt >= beforeCount + 8) {
+                            fastLspCaptured = true
+                            return@repeat
+                        }
+                    }
+                }
+                // 后台自动翻页，每屏停顿让伴侣稳定提取商品卡片（LSPosed 已直读出全量菜单则跳过划屏）
+                if (!fastLspCaptured) {
+                    repeat(swipePages.coerceIn(1, 5)) {
+                        PrivilegedShell.runWithBackend(
+                            backend,
+                            "input -d $displayId swipe 540 1760 540 760 320",
+                            timeoutMs = 4500L
+                        )
+                        delay(1150L)
+                    }
                 }
 
                 // 若降级到主屏执行，采集完毕立刻切回 WaimaiHub
@@ -197,7 +210,7 @@ object VirtualDisplayCollector {
             val safeLink = link.replace("'", "'\\''")
             val res = PrivilegedShell.runWithBackend(
                 backend,
-                "am start --display $displayId -a android.intent.action.VIEW -d '$safeLink'",
+                "am start --display $displayId -f 0x10008000 -a android.intent.action.VIEW -d '$safeLink'",
                 timeoutMs = 5000L
             )
             if (res.isSuccess && !res.output.contains("Error:", ignoreCase = true)) {

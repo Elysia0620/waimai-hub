@@ -3,6 +3,9 @@ package com.waimaihub.app.engine
 import android.util.Log
 import com.waimaihub.app.companion.OfficialAppCompanionStore
 import com.waimaihub.app.model.*
+import com.waimaihub.app.privileged.ChannelCapabilityManager
+import com.waimaihub.app.privileged.ChannelTier
+import com.waimaihub.app.privileged.VirtualDisplayCollector
 import com.waimaihub.app.webview.OffscreenWebViewPool
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -152,6 +155,60 @@ class LocalWebViewEngine(
             notes.add("${platformCn(platform)}已同步官方 App 伴侣收录（+${if (added > 0) added else snap.dishes.size} 项，0风控）")
         }
         return merged.values.toList()
+    }
+
+    /**
+     * 当设备具备后台虚拟屏能力（Tier 4 LSPosed / Tier 3 Root / Tier 2 内置无线 ADB / Tier 1 Shizuku）时，
+     * 进店菜单拉取直接全量走后台虚拟屏采集官方 App（0 H5 请求、0 H5 风控），不再触碰 Web 端菜单接口。
+     */
+    private suspend fun tryFetchPlatformMenuViaVirtualDisplay(
+        platform: String,
+        sid: String,
+        cKey: String,
+        shopName: String,
+        cached: PlatformShopCandidate,
+        pNotes: MutableList<String>
+    ): Pair<Boolean, List<PlatformDish>> {
+        val caps = ChannelCapabilityManager.capabilities.value
+        val backend = ChannelCapabilityManager.resolvePreferredShellBackend(caps) ?: return false to emptyList()
+        val isLsp = caps.effectiveTier == ChannelTier.TIER4_LSPOSED
+        val res = VirtualDisplayCollector.collectShopInBackground(
+            context = pool.appContext,
+            backend = backend,
+            platform = platform,
+            shopName = shopName,
+            shopId = sid,
+            deepLink = cached.deepLink,
+            swipePages = if (isLsp) 2 else 3,
+            lsposedActive = isLsp
+        )
+        val snap = res.snapshot ?: OfficialAppCompanionStore.findMatchingShop(platform, shopName)
+        if (snap != null && snap.dishes.isNotEmpty()) {
+            val mergedFr = (cached.fullReductions + snap.fullReductions)
+                .distinctBy { "${it.threshold}_${it.discount}" }
+                .sortedBy { it.threshold }
+            val mergedCp = (cached.coupons + snap.coupons)
+                .distinctBy { "${it.threshold}_${it.discount}" }
+            val mergedTags = (cached.promoTags + snap.promoTags).distinct().take(8)
+            val updatedShop = cached.copy(
+                minOrderPrice = snap.minOrderPrice.takeIf { it > 0.0 } ?: cached.minOrderPrice,
+                baseDeliveryFee = if (snap.baseDeliveryFee > 0.0 || cached.baseDeliveryFee == 0.0) snap.baseDeliveryFee else cached.baseDeliveryFee,
+                fullReductions = mergedFr,
+                coupons = mergedCp,
+                promoTags = mergedTags
+            )
+            shopCache[cKey] = updatedShop
+            val label = if (isLsp) "LSPosed+虚拟屏" else "${caps.effectiveTier.shortBadge}后台虚拟屏"
+            val note = "${platformCn(platform)}已通过 $label 采集（${snap.dishes.size} 项，0 H5风控）"
+            pNotes.add(note)
+            menuPlatformCache[cKey] = CachedPlatformMenu(snap.dishes, listOf(note), System.currentTimeMillis())
+            withContext(Dispatchers.IO) {
+                diskCache.putPlatformMenu(cKey, snap.dishes, listOf(note), updatedShop)
+            }
+            return true to snap.dishes
+        }
+        pNotes.add("${platformCn(platform)}后台虚拟屏暂未提取到更多菜品（${res.message}），已避开 H5 风控并保留预览菜")
+        return true to cached.previewDishes
     }
 
     fun isInRiskCooldown(platform: String): Boolean {
@@ -991,7 +1048,14 @@ class LocalWebViewEngine(
                         hitCache = true
                     } else if (cached != null) {
                         mtList.addAll(cached.previewDishes)
-                        if (isInRiskCooldown("meituan") || pool.isRiskPage("meituan")) {
+                        val (usedVdMt, vdMtDishes) = tryFetchPlatformMenuViaVirtualDisplay("meituan", sid, cKey, mtShopName, cached, pNotes)
+                        if (usedVdMt) {
+                            if (vdMtDishes.isNotEmpty()) {
+                                mtList.clear()
+                                mtList.addAll(vdMtDishes)
+                            }
+                            incompleteMeituanTags.remove(sid)
+                        } else if (isInRiskCooldown("meituan") || pool.isRiskPage("meituan")) {
                             markRiskCooldown("meituan")
                             pNotes.add("美团需要安全滑块验证：点「去美团验证」或切「官方App抄价（0风控）」即可补齐美团菜单")
                         } else {
@@ -1173,7 +1237,13 @@ class LocalWebViewEngine(
                         hitCache = true
                     } else if (cached != null) {
                         eleList.addAll(cached.previewDishes)
-                        if (isInRiskCooldown("eleme") || pool.isRiskPage("eleme")) {
+                        val (usedVdEle, vdEleDishes) = tryFetchPlatformMenuViaVirtualDisplay("eleme", sid, cKey, eleShopName, cached, pNotes)
+                        if (usedVdEle) {
+                            if (vdEleDishes.isNotEmpty()) {
+                                eleList.clear()
+                                eleList.addAll(vdEleDishes)
+                            }
+                        } else if (isInRiskCooldown("eleme") || pool.isRiskPage("eleme")) {
                             markRiskCooldown("eleme")
                             pNotes.add("饿了么需要安全滑块验证：点「去饿了么验证」完成滑块后点「完成并返回」即可单独补拉饿了么菜单")
                         } else {
@@ -1310,7 +1380,10 @@ class LocalWebViewEngine(
                         hitCache = true
                     } else if (cached != null) {
                         jdList = cached.previewDishes
-                        if (!pool.hasLoginCookie("jd") || isJdLoginPage()) {
+                        val (usedVdJd, vdJdDishes) = tryFetchPlatformMenuViaVirtualDisplay("jd", sid, cKey, jdShopName, cached, pNotes)
+                        if (usedVdJd) {
+                            if (vdJdDishes.isNotEmpty()) jdList = vdJdDishes
+                        } else if (!pool.hasLoginCookie("jd") || isJdLoginPage()) {
                             pNotes.add("京东尚未登录：点「去京东登录」登录后返回即可单独补拉京东菜单")
                         } else if (isInRiskCooldown("jd") || isJdRiskPage()) {
                             markRiskCooldown("jd")
