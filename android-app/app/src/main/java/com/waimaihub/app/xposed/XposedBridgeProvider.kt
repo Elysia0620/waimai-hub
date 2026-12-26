@@ -298,12 +298,6 @@ class XposedBridgeProvider : ContentProvider() {
                                 isFullMenuSample = true
                             )
                             Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
-                        } else {
-                            runCatching {
-                                context?.applicationContext?.let { ctx ->
-                                    java.io.File(ctx.cacheDir, "jd_prodlist_last_unparsed.json").writeText(rawJson.take(2_000_000), Charsets.UTF_8)
-                                }
-                            }
                         }
                     }
                 } else if (kind == "search") {
@@ -421,7 +415,7 @@ class XposedBridgeProvider : ContentProvider() {
      * 兜底解析京东秒送/到家原生 App 门店商品 JSON：严格校验秒送字段并剔除数码/网购商品，严防污染餐饮菜单。
      */
     private fun parseGenericNativeJdDishes(raw: String): List<PlatformDish> {
-        if (!raw.contains("\"prodList\"") && !raw.contains("\"packageFee\"") && !raw.contains("shop_bpaas")) {
+        if (!raw.contains("\"prodList\"") && !raw.contains("\"packageFee\"") && !raw.contains("\"prodName\"") && !raw.contains("\"skuName\"")) {
             return emptyList()
         }
         val nonFoodRe = Regex("""(手机|耳机|笔记本|显卡|电脑|平板|手表|机器人|相机|路由器|电视|空调|洗衣机|索尼|苹果|华为|红魔|努比亚|SONY|iPhone|iPad|nubia|PRO\+|Ultra)""", RegexOption.IGNORE_CASE)
@@ -434,7 +428,7 @@ class XposedBridgeProvider : ContentProvider() {
                 when (el) {
                     is JsonArray -> el.forEach { walk(it, depth + 1) }
                     is JsonObject -> {
-                        val name = el["skuName"]?.jsonPrimitive?.contentOrNull?.trim()
+                        val name = (el["skuName"]?.jsonPrimitive?.contentOrNull ?: el["prodName"]?.jsonPrimitive?.contentOrNull)?.trim()
                         val skuId = el["skuId"]?.jsonPrimitive?.contentOrNull?.trim()
                         if (!name.isNullOrBlank() && !skuId.isNullOrBlank() && !nonFoodRe.containsMatchIn(name) && seen.add(skuId)) {
                             val priceStr = el["realTimePrice"]?.jsonPrimitive?.contentOrNull

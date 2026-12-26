@@ -82,6 +82,7 @@ object PlatformParsers {
             s.startsWith("https://") -> s
             s.startsWith("http://") -> "https://" + s.removePrefix("http://")
             s.startsWith("//") -> "https:$s"
+            s.startsWith("jfs/") -> "https://m.360buyimg.com/mobilecms/$s"
             elemeHashFallback && s.length >= 16 && !s.contains("/") -> {
                 val ext = when {
                     s.endsWith("png", ignoreCase = true) -> "png"
@@ -1384,7 +1385,9 @@ object PlatformParsers {
                 ?: obj["handPrice"].asStr
                 ?: obj["jdPrice"].asStr
                 ?: obj["price"].asStr
+                ?: obj["purchasePrice"].asStr
                 ?: obj["majorPrice"].asObj?.get("price").asStr
+                ?: obj["priceMap"].asObj?.get("majorPrice").asObj?.get("price").asStr
                 ?: obj["priceInfo"].asObj?.get("price").asStr
                 ?: obj["salePrice"].asStr
             val parsed = extractFirstNumber(direct, 0.0)
@@ -1397,18 +1400,19 @@ object PlatformParsers {
         }
 
         fun parseSingleProd(p: JsonObject, catName: String) {
-            val skuId = p["skuId"].asStr ?: p["id"].asStr ?: return
-            val name = (p["skuName"].asStr ?: p["name"].asStr ?: p["wareName"].asStr)?.trim() ?: return
+            val skuId = p["skuId"].asStr ?: p["warepid"].asStr ?: p["productId"].asStr ?: p["id"].asStr ?: return
+            val name = (p["skuName"].asStr ?: p["name"].asStr ?: p["wareName"].asStr ?: p["prodName"].asStr)?.trim() ?: return
             if (name.length < 2) return
             val jdImg = normalizeImageUrl(p["imgUrl"].asStr ?: p["imageUrl"].asStr ?: p["picUrl"].asStr ?: p["img"].asStr)
             val basePrice = extractJdPrice(p, 0.0)
             val orig = extractFirstNumber(
-                p["basicPrice"].asStr ?: p["originPrice"].asStr ?: p["linePrice"].asStr,
+                p["basicPrice"].asStr ?: p["originalPrice"].asStr ?: p["originPrice"].asStr ?: p["linePrice"].asStr ?: p["jgLinePrice"].asStr,
                 basePrice
             )
             val pkgFee = p["packageFee"].asDbl?.takeIf { it >= 0.0 }
                 ?: extractFirstNumber(p["packageFee"].asStr, 1.0)
-            val inStock = (p["stockCount"].asInt ?: 1) > 0 && (p["stockState"].asInt ?: 1) != 0
+            val inStock = p["noSaleFlag"].asBool != true && (p["stockStatus"].asInt ?: 1) != 0 &&
+                (p["stockCount"].asInt ?: 1) > 0 && (p["stockState"].asInt ?: 1) != 0
             val isMultiSpec = (p["showMultiSpec"].asBool == true) ||
                 (p["isMultiSpec"].asBool == true) ||
                 (p["multiSpec"].asBool == true) ||
@@ -1509,7 +1513,7 @@ object PlatformParsers {
                         prodArr.forEach { pEl ->
                             pEl.asObj?.let { parseSingleProd(it, nextCat) }
                         }
-                    } else if (el["skuId"].asStr != null && (el["skuName"].asStr != null || el["wareName"].asStr != null)) {
+                    } else if (el["skuId"].asStr != null && (el["skuName"].asStr != null || el["wareName"].asStr != null || el["prodName"].asStr != null)) {
                         parseSingleProd(el, nextCat)
                     }
 
