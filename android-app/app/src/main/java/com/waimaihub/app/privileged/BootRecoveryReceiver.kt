@@ -66,11 +66,13 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                 Thread.sleep(2500L)
                 val (hasRoot, _) = PrivilegedShell.detectRoot(forceRefresh = true)
                 if (hasRoot) {
-                    Log.i(TAG, "Root detected on boot; enabling local adbd:5555 and companion service")
-                    PrivilegedShell.runRootCommand(
-                        "setprop service.adb.tcp.port 5555; stop adbd; start adbd",
-                        timeoutMs = 6000L
-                    )
+                    if (action != Intent.ACTION_MY_PACKAGE_REPLACED) {
+                        Log.i(TAG, "Root detected on boot; enabling local adbd:5555 and companion service")
+                        PrivilegedShell.runRootCommand(
+                            "setprop service.adb.tcp.port 5555; stop adbd; start adbd",
+                            timeoutMs = 6000L
+                        )
+                    }
                     WaimaiCompanionService.tryEnableViaRoot(appCtx)
                     ensureSelfWriteSecureSettings(appCtx, ShellBackend.ROOT)
                     return@execute

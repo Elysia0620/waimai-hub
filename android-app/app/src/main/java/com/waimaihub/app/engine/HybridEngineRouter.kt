@@ -755,7 +755,7 @@ class LocalWebViewEngine(
         val loginHint = "京东尚未登录，点「去登录」登录京东账号后即可同步京东价格"
         val hasCookie = pool.hasLoginCookie("jd")
 
-        if (isJdLoginPage()) {
+        if (!hasCookie && isJdLoginPage()) {
             return emptyList<PlatformShopCandidate>() to loginHint
         }
         if (!hasCookie) {
@@ -824,6 +824,18 @@ class LocalWebViewEngine(
             if (def.isCancelled) null else runCatching { def.await() }.getOrNull()
         }
 
+        val (shops, baseHint) = if (ev != null) {
+            withContext(Dispatchers.Default) { PlatformParsers.parseJdSearch(ev.body) }
+        } else {
+            emptyList<PlatformShopCandidate>() to null
+        }
+
+        // 只要 search_lbsChannelSearch 已经成功返回真实门店，绝不因页面附属登录弹窗或延迟跳 plogin 而丢弃结果并误报未登录！
+        if (shops.isNotEmpty()) {
+            pool.clearPendingVerifyUrl("jd")
+            return shops to baseHint
+        }
+
         if (isJdLoginPage()) {
             return emptyList<PlatformShopCandidate>() to loginHint
         }
@@ -833,12 +845,6 @@ class LocalWebViewEngine(
             }
             markRiskCooldown("jd")
             return emptyList<PlatformShopCandidate>() to riskHint
-        }
-
-        val (shops, baseHint) = if (ev != null) {
-            withContext(Dispatchers.Default) { PlatformParsers.parseJdSearch(ev.body) }
-        } else {
-            emptyList<PlatformShopCandidate>() to null
         }
 
         if (shops.isEmpty() && baseHint.isNullOrBlank()) {
@@ -865,7 +871,7 @@ class LocalWebViewEngine(
         val jdRiskBlocked = inspectObj?.get("riskBlocked")?.jsonPrimitive?.booleanOrNull == true
         val jdRiskReason = inspectObj?.get("riskReason")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
 
-        if (jdLoginRequired || (!pool.hasLoginCookie("jd") && shops.isEmpty())) {
+        if (shops.isEmpty() && (jdLoginRequired || !pool.hasLoginCookie("jd"))) {
             return shops to loginHint
         }
         if (jdRiskBlocked) {
