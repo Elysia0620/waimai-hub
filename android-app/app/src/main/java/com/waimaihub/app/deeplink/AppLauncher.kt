@@ -34,17 +34,25 @@ object AppLauncher {
      * - 京东秒送：openapp.jdmobile://virtual?params={"category":"jump","des":"m","url":"https://hour.jd.com/mscenter/mssearch/result?..."}
      * - 美团：imeituan://www.meituan.com/web?url=https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=...（复用官方已登录 KNBWebView）
      */
-    fun buildSearchDeepLinks(platform: String, keyword: String): List<String> = buildList {
+    fun buildSearchDeepLinks(
+        platform: String,
+        keyword: String,
+        lat: Double = 0.0,
+        lng: Double = 0.0
+    ): List<String> = buildList {
         val kw = keyword.trim()
         if (kw.isBlank()) return@buildList
         val enc = java.net.URLEncoder.encode(kw, "UTF-8")
+        val hashGeo = if (lat != 0.0 && lng != 0.0) {
+            String.format(java.util.Locale.US, "#_wmlat=%.6f&_wmlng=%.6f", lat, lng)
+        } else ""
         when (platform) {
             "eleme" -> {
                 add("eleme://xsearchresult?keyword=$enc")
                 add("eleme://search?keyword=$enc")
             }
             "jd" -> {
-                val searchUrl = "https://hour.jd.com/mscenter/mssearch/result?keyword=$enc&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D"
+                val searchUrl = "https://hour.jd.com/mscenter/mssearch/result?keyword=$enc&extParams=%7B%22hourlyGoChannelStyle%22%3A%221%22%7D$hashGeo"
                 val escapedUrl = searchUrl.replace("\\", "\\\\").replace("\"", "\\\"")
                 val params = java.net.URLEncoder.encode(
                     """{"category":"jump","des":"m","url":"$escapedUrl"}""",
@@ -53,7 +61,7 @@ object AppLauncher {
                 add("openapp.jdmobile://virtual?params=$params")
             }
             "meituan" -> {
-                val h5Search = "https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=$enc"
+                val h5Search = "https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=$enc$hashGeo"
                 add("imeituan://www.meituan.com/web?url=${java.net.URLEncoder.encode(h5Search, "UTF-8")}")
                 add("imeituan://www.meituan.com/foodsearch/result?q=$enc")
             }
@@ -72,7 +80,9 @@ object AppLauncher {
         shopId: String?,
         deepLink: String? = null,
         venderId: String? = null,
-        shopUrl: String? = null
+        shopUrl: String? = null,
+        lat: Double = 0.0,
+        lng: Double = 0.0
     ): List<String> = buildList {
         val cleanSid = shopId?.takeIf {
             !it.startsWith("mt_dom_") && !it.startsWith("ele_dom_") && !it.startsWith("cmp_")
@@ -101,11 +111,17 @@ object AppLauncher {
                 }
             }
             "jd" -> {
-                val msstoreUrl = shopUrl?.takeIf { it.contains("hour.jd.com/msstore") }
+                val baseMsstore = shopUrl?.takeIf { it.contains("hour.jd.com/msstore") }
                     ?: cleanSid?.let { sid ->
                         val vPart = if (!cleanVender.isNullOrBlank()) "venderId=$cleanVender&" else ""
                         "https://hour.jd.com/msstore/index?${vPart}storeId=$sid"
                     }
+                val hashGeo = if (lat != 0.0 && lng != 0.0) {
+                    String.format(java.util.Locale.US, "#_wmlat=%.6f&_wmlng=%.6f", lat, lng)
+                } else ""
+                val msstoreUrl = baseMsstore?.let { u ->
+                    if (hashGeo.isNotBlank() && !u.contains("#")) "$u$hashGeo" else u
+                }
                 if (!msstoreUrl.isNullOrBlank()) {
                     val escapedUrl = msstoreUrl.replace("\\", "\\\\").replace("\"", "\\\"")
                     val params = java.net.URLEncoder.encode(

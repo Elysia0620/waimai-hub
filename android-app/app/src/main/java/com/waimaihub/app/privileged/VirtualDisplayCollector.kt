@@ -97,7 +97,9 @@ object VirtualDisplayCollector {
         backend: ShellBackend,
         platform: String,
         keyword: String,
-        lsposedActive: Boolean = false
+        lsposedActive: Boolean = false,
+        lat: Double = 0.0,
+        lng: Double = 0.0
     ): VirtualDisplaySearchResult = collectMutex.withLock {
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
@@ -130,7 +132,7 @@ object VirtualDisplayCollector {
             OfficialAppCompanionStore.setActiveSearch(platform, keyword)
 
             try {
-                val links = AppLauncher.buildSearchDeepLinks(platform, keyword)
+                val links = AppLauncher.buildSearchDeepLinks(platform, keyword, lat, lng)
                 val launched = launchLinksOnDisplay(appCtx, backend, displayId, platform, links)
                 if (!launched) {
                     return@withContext VirtualDisplaySearchResult(
@@ -224,7 +226,9 @@ object VirtualDisplayCollector {
         shopUrl: String? = null,
         deepLink: String? = null,
         swipePages: Int = 3,
-        lsposedActive: Boolean = false
+        lsposedActive: Boolean = false,
+        lat: Double = 0.0,
+        lng: Double = 0.0
     ): VirtualDisplayCollectResult = collectMutex.withLock {
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
@@ -256,7 +260,9 @@ object VirtualDisplayCollector {
                     shopId = shopId,
                     venderId = venderId,
                     shopUrl = shopUrl,
-                    deepLink = deepLink
+                    deepLink = deepLink,
+                    lat = lat,
+                    lng = lng
                 )
                 if (!launched) {
                     return@withContext VirtualDisplayCollectResult(
@@ -483,14 +489,18 @@ object VirtualDisplayCollector {
         shopId: String?,
         venderId: String?,
         shopUrl: String?,
-        deepLink: String?
+        deepLink: String?,
+        lat: Double = 0.0,
+        lng: Double = 0.0
     ): Boolean {
         val links = AppLauncher.buildShopDeepLinks(
             platform = platform,
             shopId = shopId,
             deepLink = deepLink,
             venderId = venderId,
-            shopUrl = shopUrl
+            shopUrl = shopUrl,
+            lat = lat,
+            lng = lng
         )
         return launchLinksOnDisplay(context, backend, displayId, platform, links)
     }

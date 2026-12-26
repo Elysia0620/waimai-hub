@@ -411,8 +411,20 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         return sb.toString()
     }
 
+    private fun parseHashGeo(url: String): Pair<Double, Double>? {
+        val latM = Regex("""_wmlat=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        val lngM = Regex("""_wmlng=(-?\d+(?:\.\d+)?)""").find(url)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        if (latM == null || lngM == null || (latM == 0.0 && lngM == 0.0)) return null
+        return latM to lngM
+    }
+
     private fun buildWebSnifferJs(platform: String, onVirtualDisplay: Boolean, pageUrl: String): String {
         val autoStepJd = platform == "jd" && onVirtualDisplay && pageUrl.contains("msstore", ignoreCase = true)
+        val geo = if (onVirtualDisplay) parseHashGeo(pageUrl) else null
+        val wmLat = geo?.first ?: 0.0
+        val wmLng = geo?.second ?: 0.0
+        val enableGeoSync = onVirtualDisplay && wmLat != 0.0 && wmLng != 0.0
+        val userInBeijing = wmLat in 39.4..40.6 && wmLng in 115.7..117.2
         return """
             (function(){
               try{
@@ -421,7 +433,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 }
                 var sendCap=function(u,b){
                   try{
-                    if(!b||b.length<250)return;
+                    if(!b||b.length<80)return;
                     var t=b.trim();
                     if(!(t[0]==='{'||t[0]==='['||/^[a-zA-Z0-9_${'$'}]+\s*\(\s*[\{\[]/.test(t)))return;
                     var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,1500000);
@@ -429,9 +441,64 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     if(q&&q.length<48){q.push(pkt);}
                   }catch(e){}
                 };
+                if(${if (enableGeoSync) "true" else "false"}){
+                  var wmLat=$wmLat, wmLng=$wmLng, userInBj=${if (userInBeijing) "true" else "false"};
+                  if(!window.__WM_XP_GEO__ && navigator && navigator.geolocation){
+                    Object.defineProperty(window,'__WM_XP_GEO__',{value:true,enumerable:false,configurable:true});
+                    var mkPos=function(){return {coords:{latitude:wmLat,longitude:wmLng,accuracy:25,altitude:null,altitudeAccuracy:null,heading:null,speed:null},timestamp:Date.now()};};
+                    try{
+                      navigator.geolocation.getCurrentPosition=function(ok){setTimeout(function(){ok&&ok(mkPos());},20);};
+                      navigator.geolocation.watchPosition=function(ok){setTimeout(function(){ok&&ok(mkPos());},20);return 1;};
+                    }catch(e){}
+                  }
+                  if('${platform}'==='jd' && !userInBj && !window.__WM_XP_STR__){
+                    Object.defineProperty(window,'__WM_XP_STR__',{value:true,enumerable:false,configurable:true});
+                    var origStr=JSON.stringify;
+                    var latKeys=['latitude','lat','userLat','geoLat','lbsLat'];
+                    var lngKeys=['longitude','lng','lon','userLng','geoLng','lbsLng'];
+                    var isBj=function(la,lo){var a=Number(la),o=Number(lo);return isFinite(a)&&isFinite(o)&&a>39.4&&a<40.6&&o>115.7&&o<117.2;};
+                    var isEmptyC=function(v){return v===null||v===undefined||v===''||Number(v)===0;};
+                    var patchObj=function(obj,d){
+                      if(!obj||typeof obj!=='object'||Array.isArray(obj)||d>4)return obj;
+                      var laK=null,loK=null;
+                      for(var i=0;i<latKeys.length;i++){if(latKeys[i] in obj){laK=latKeys[i];break;}}
+                      for(var j=0;j<lngKeys.length;j++){if(lngKeys[j] in obj){loK=lngKeys[j];break;}}
+                      var cp=null;
+                      if(laK&&loK&&(isBj(obj[laK],obj[loK])||(isEmptyC(obj[laK])&&isEmptyC(obj[loK])))){
+                        cp=Object.assign({},obj);
+                        cp[laK]=typeof obj[laK]==='string'?String(wmLat):wmLat;
+                        cp[loK]=typeof obj[loK]==='string'?String(wmLng):wmLng;
+                        if('cityName' in cp && /北京/.test(String(cp.cityName)))cp.cityName='';
+                        if('city' in cp && /北京/.test(String(cp.city)))cp.city='';
+                        if('cityId' in cp && (String(cp.cityId)==='1'||String(cp.cityId)==='72'))delete cp.cityId;
+                        if('areaCode' in cp && /^1_/.test(String(cp.areaCode)))delete cp.areaCode;
+                        if('addressId' in cp)delete cp.addressId;
+                      }
+                      var src=cp||obj;
+                      var ks=Object.keys(src);
+                      for(var k=0;k<ks.length;k++){
+                        var v=src[ks[k]];
+                        if(v&&typeof v==='object'&&!Array.isArray(v)){
+                          var nv=patchObj(v,d+1);
+                          if(nv!==v){if(!cp)cp=Object.assign({},obj);cp[ks[k]]=nv;}
+                        }
+                      }
+                      return cp||obj;
+                    };
+                    JSON.stringify=function(val,rep,sp){
+                      try{
+                        if(val&&typeof val==='object'&&!Array.isArray(val)){
+                          var p=patchObj(val,0);
+                          if(p!==val)return origStr.call(this,p,rep,sp);
+                        }
+                      }catch(e){}
+                      return origStr.apply(this,arguments);
+                    };
+                  }
+                }
                 var matchUrl=function(u){
                   if(!u||typeof u!=='string')return false;
-                  return /search_lbsChannelSearch|getShopMainFloor|shop_bpaas_prodlist|shop_bpaas_popup_storeCoupon|openh5\/search\/globalpage|openh5\/v2\/poi\/food|openh5\/poi\/menuproducts|openh5\/poi\/info|mtop\.relationrecommend|mtop\.alsc\.waimai\.store/i.test(u);
+                  return /search_lbsChannelSearch|getShopMainFloor|shop_bpaas_prodlist|shop_bpaas_popup_storeCoupon|address_cmpnt_queryCurrentAddress|m_address_cmpnt_completionAddressInfo|openh5\/search\/globalpage|openh5\/v2\/poi\/food|openh5\/poi\/menuproducts|openh5\/poi\/info|mtop\.relationrecommend|mtop\.alsc\.waimai\.store/i.test(u);
                 };
                 var enrich=function(rawUrl,body){
                   try{
@@ -452,7 +519,11 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     var of=window.fetch;
                     window.fetch=function(input,init){
                       var ru=typeof input==='string'?input:(input&&input.url)||'';
-                      var u=enrich(ru,init&&init.body);
+                      var bRaw=init&&init.body;
+                      var u=enrich(ru,bRaw);
+                      if(/search_lbsChannelSearch/i.test(u)&&typeof bRaw==='string'){
+                        sendCap('__DIAG__:'+u,JSON.stringify({req:bRaw.slice(0,360)}));
+                      }
                       return of.apply(this,arguments).then(function(res){
                         if(matchUrl(u)){res.clone().text().then(function(txt){sendCap(u,txt);}).catch(function(){});}
                         return res;
@@ -465,6 +536,9 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     X.prototype.open=function(m,u){this.__wmxu=u;return oo.apply(this,arguments);};
                     X.prototype.send=function(body){
                       var u=enrich(this.__wmxu,body);
+                      if(/search_lbsChannelSearch/i.test(u)&&typeof body==='string'){
+                        sendCap('__DIAG__:'+u,JSON.stringify({req:body.slice(0,360)}));
+                      }
                       this.addEventListener('load',function(){try{if(matchUrl(u))sendCap(u,this.responseText||'');}catch(e){}});
                       return os.apply(this,arguments);
                     };
@@ -529,7 +603,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
 
     private fun inspectAndForward(platform: String, raw: String, urlHint: String = "") {
         val len = raw.length
-        if (len < 300 || len > 2_000_000) return
+        if (len < 60 || len > 2_000_000) return
         val trimmedStart = raw.firstOrNull { !it.isWhitespace() } ?: return
         if (trimmedStart != '{' && trimmedStart != '[') return
 
@@ -576,6 +650,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 else -> null
             }
             "jd" -> when {
+                u.startsWith("__diag__:") || u.contains("address_cmpnt_querycurrentaddress") || u.contains("m_address_cmpnt_completionaddressinfo") -> "diag"
                 u.contains("search_lbschannelsearch") -> "search"
                 u.contains("shop_bpaas_prodlist") || u.contains("getshopmainfloor") || u.contains("shop_bpaas_popup_storecoupon") -> "menu"
                 // 严格限定京东秒送 / 到家门店菜单接口，绝不拦截京东主站网购商品推荐流（防止索尼耳机/手机污染外卖菜单）

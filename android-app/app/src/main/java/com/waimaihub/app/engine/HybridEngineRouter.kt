@@ -198,7 +198,9 @@ class LocalWebViewEngine(
             shopUrl = cached.shopUrl,
             deepLink = cached.deepLink,
             swipePages = if (isLsp) 2 else 3,
-            lsposedActive = isLsp
+            lsposedActive = isLsp,
+            lat = pool.currentLat,
+            lng = pool.currentLng
         )
         val snap = res.snapshot ?: OfficialAppCompanionStore.findMatchingShop(platform, shopName)
         if (snap != null && snap.dishes.size >= 3) {
@@ -263,7 +265,9 @@ class LocalWebViewEngine(
             backend = backend,
             platform = platform,
             keyword = keyword,
-            lsposedActive = isLsp
+            lsposedActive = isLsp,
+            lat = pool.currentLat,
+            lng = pool.currentLng
         )
         return true to res.candidates
     }
@@ -538,8 +542,14 @@ class LocalWebViewEngine(
                     delay(300L)
                     runCatching {
                         val (usedVd, vdShops) = trySearchPlatformViaVirtualDisplay("jd", kw)
+                        val userNotInBeijing = !location.address.contains("北京") && !(location.lat in 39.4..40.6 && location.lng in 115.7..117.2)
+                        val looksLikeBeijingFallback = userNotInBeijing && vdShops.isNotEmpty() &&
+                            vdShops.none { it.shopName.contains(kw, ignoreCase = true) } &&
+                            vdShops.count { it.shopName.contains("北京") || it.shopName.contains("朝阳") || it.shopName.contains("三里屯") } >= 2
                         when {
-                            usedVd && vdShops.isNotEmpty() -> vdShops to null
+                            usedVd && vdShops.isNotEmpty() && !looksLikeBeijingFallback -> vdShops to null
+                            usedVd && looksLikeBeijingFallback ->
+                                emptyList<PlatformShopCandidate>() to "京东当前返回北京默认门店（定位未同步到当前位置），请点「重搜」或检查京东秒送收货地址"
                             usedVd && !pool.hasLoginCookie("jd") ->
                                 emptyList<PlatformShopCandidate>() to "京东虚拟屏暂未截获门店，请确认京东 App 已登录并允许 LSPosed 作用域（或关闭虚拟屏走 WebView）"
                             else -> searchJd(kw)
@@ -604,7 +614,7 @@ class LocalWebViewEngine(
         val allEnabledFound = activeSet.all { !byPlatform[it].isNullOrEmpty() }
         if (aggregated.isNotEmpty() && allEnabledFound && errors.isEmpty() && hints.values.none {
                 it.contains("验证") || it.contains("限流") || it.contains("风控") ||
-                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到")
+                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到") || it.contains("默认门店")
             }
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())
@@ -703,7 +713,7 @@ class LocalWebViewEngine(
         val allEnabledFound = activeSet.all { !byPlatform[it].isNullOrEmpty() }
         if (aggregated.isNotEmpty() && allEnabledFound && errors.isEmpty() && hints.values.none {
                 it.contains("验证") || it.contains("限流") || it.contains("风控") ||
-                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到")
+                    it.contains("尚未登录") || it.contains("暂未截获") || it.contains("未找到") || it.contains("默认门店")
             }
         ) {
             searchCache[sKey] = CachedSearch(resp, System.currentTimeMillis())

@@ -80,6 +80,11 @@ class XposedBridgeProvider : ContentProvider() {
                 val payload = extras?.getString("json").orEmpty()
                 val shopHint = extras?.getString("shopName").orEmpty()
                 val urlHint = extras?.getString("url").orEmpty()
+                if (kind == "diag") {
+                    val safe = payload.replace(Regex("""[A-Za-z0-9_-]{32,}"""), "<RED>").take(420)
+                    Log.i(TAG, "DIAG [$platform] url=${urlHint.take(90)} body=$safe")
+                    return Bundle().apply { putBoolean("ok", true) }
+                }
                 if (platform.isBlank() || payload.length < 200) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
