@@ -873,36 +873,49 @@
     };
   });
 
-  // 7. 京东秒送门店页自动点选左侧分类（由页面自身触发合法签名 shop_bpaas_prodlist，零伪造请求）
+  // 7. 京东秒送门店页自动点选左侧分类 + 滚动内部列表容器（由京东页面原生触发 shop_bpaas_prodlist_batch）
   setHiddenFlag('__waimaiAdvanceJdCategories', function (stepIdx) {
     try {
       const idx = Number(stepIdx) || 1;
-      const all = Array.from(document.querySelectorAll('div, li, span'));
-      const leftTabs = all.filter(el => {
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 36 || rect.width > 130 || rect.height < 26 || rect.height > 76) return false;
-        if (rect.left > 40 || rect.top < 120 || rect.top > window.innerHeight - 60) return false;
-        const txt = (el.innerText || '').trim();
-        if (!txt || txt.length > 14 || txt.includes('\n') && txt.split('\n').length > 2) return false;
-        if (/^(全部分类|搜店内|门店|评价|商家|去结算|购物车)$/.test(txt)) return false;
-        return el.children.length <= 3;
+      let clicked = '';
+      // 先滚动内部商品滚动容器（hour.jd.com 商品流在内部 overflow-y div 中，而非 window）
+      const scrollers = Array.from(document.querySelectorAll('div, main, section')).filter(el => {
+        const st = getComputedStyle(el);
+        return (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 80;
       });
-      const uniqueTabs = [];
-      const seenTop = [];
-      for (const el of leftTabs) {
-        const top = Math.round(el.getBoundingClientRect().top);
-        if (seenTop.every(t => Math.abs(t - top) > 18)) {
-          seenTop.push(top);
-          uniqueTabs.push(el);
+      scrollers.forEach(s => {
+        const rect = s.getBoundingClientRect();
+        if (rect.left >= window.innerWidth * 0.2 || rect.width >= window.innerWidth * 0.55) {
+          s.scrollTop = Math.min(s.scrollHeight, s.scrollTop + Math.max(420, Math.round(s.clientHeight * 0.85)));
+          s.dispatchEvent(new Event('scroll', { bubbles: true }));
+        }
+      });
+
+      // 同时点选左侧分类栏的第 idx 个真实分类项
+      const leftRail = scrollers.find(s => {
+        const r = s.getBoundingClientRect();
+        return r.left <= 30 && r.width >= 50 && r.width <= window.innerWidth * 0.38 && r.height >= 180;
+      });
+      if (leftRail) {
+        const items = Array.from(leftRail.querySelectorAll('div, li')).filter(el => {
+          const r = el.getBoundingClientRect();
+          const t = (el.innerText || '').trim();
+          return r.width >= 40 && r.height >= 24 && r.height <= 88 && t.length >= 2 && t.length <= 16 && el.children.length <= 4;
+        });
+        const unique = [];
+        const tops = [];
+        for (const el of items) {
+          const tp = Math.round(el.getBoundingClientRect().top);
+          if (tops.every(x => Math.abs(x - tp) > 16)) { tops.push(tp); unique.push(el); }
+        }
+        unique.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        if (idx < unique.length) {
+          unique[idx].click();
+          clicked = (unique[idx].innerText || '').trim().slice(0, 14);
         }
       }
-      uniqueTabs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
-      if (idx < uniqueTabs.length) {
-        uniqueTabs[idx].click();
-        return JSON.stringify({ ok: true, clicked: (uniqueTabs[idx].innerText || '').trim().slice(0, 14), total: uniqueTabs.length });
-      }
-      window.scrollBy(0, 520);
-      return JSON.stringify({ ok: false, total: uniqueTabs.length });
+      window.scrollBy(0, 480);
+      return JSON.stringify({ ok: true, clicked, scrollers: scrollers.length });
     } catch (e) {
       return JSON.stringify({ ok: false, err: String(e) });
     }

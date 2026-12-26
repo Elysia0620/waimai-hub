@@ -1439,24 +1439,25 @@ class LocalWebViewEngine(
                                     val ev = pool.awaitNextApiEvent("jd", since, waitMs) { e ->
                                         e !in processed &&
                                             (e.url.contains("shop_bpaas_prodlist", ignoreCase = true) ||
+                                                e.url.contains("getShopMainFloor", ignoreCase = true) ||
                                                 e.url.contains("shop_bpaas_popup_storeCoupon", ignoreCase = true))
                                     }
                                     if (ev == null) {
-                                        if (fullJdMap.isNotEmpty() && fullJdMap.size < 65 && jdCatStep <= 5) {
-                                            val advRes = runCatching {
+                                        if (fullJdMap.size < 65 && jdCatStep <= 6) {
+                                            runCatching {
                                                 pool.evalJs("jd", "window.__waimaiAdvanceJdCategories($jdCatStep)")
-                                            }.getOrDefault("")
-                                            jdCatStep++
-                                            if (advRes.contains("\"ok\":true")) {
-                                                delay(250L)
-                                                continue
                                             }
+                                            jdCatStep++
+                                            delay(280L)
+                                            continue
                                         }
                                         break
                                     }
                                     processed.add(ev)
 
-                                    if (ev.url.contains("shop_bpaas_prodlist", ignoreCase = true)) {
+                                    if (ev.url.contains("shop_bpaas_prodlist", ignoreCase = true) ||
+                                        ev.url.contains("getShopMainFloor", ignoreCase = true)
+                                    ) {
                                         if (jdCode601Regex.containsMatchIn(ev.body)) blocked601 = true
                                         val parsed = runCatching {
                                             withContext(Dispatchers.Default) { PlatformParsers.parseJdStoreProdList(ev.body) }

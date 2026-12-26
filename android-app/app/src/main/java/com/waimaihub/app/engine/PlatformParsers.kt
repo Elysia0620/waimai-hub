@@ -1375,113 +1375,155 @@ object PlatformParsers {
 
     fun parseJdStoreProdList(rawBody: String): List<PlatformDish> {
         val root = runCatching { json.parseToJsonElement(rawBody).asObj }.getOrNull() ?: return emptyList()
-        val bodyArr = root["body"].asArr ?: return emptyList()
         val dishes = mutableListOf<PlatformDish>()
         val seen = mutableSetOf<String>()
 
-        for (catEl in bodyArr) {
-            val catObj = catEl.asObj ?: continue
-            val catName = catObj["cateName"].asStr ?: "门店商品"
-            val prodList = catObj["prodList"].asArr ?: continue
-            for (pEl in prodList) {
-                val p = pEl.asObj ?: continue
-                val skuId = p["skuId"].asStr ?: continue
-                val name = p["skuName"].asStr?.trim() ?: continue
-                val jdImg = normalizeImageUrl(p["imgUrl"].asStr ?: p["imageUrl"].asStr ?: p["picUrl"].asStr)
-                val basePrice = extractFirstNumber(
-                    p["realTimePrice"].asStr
-                        ?: p["handPrice"].asStr
-                        ?: p["jdPrice"].asStr
-                        ?: p["price"].asStr,
-                    0.0
-                )
-                val orig = extractFirstNumber(p["basicPrice"].asStr, basePrice)
-                val pkgFee = p["packageFee"].asDbl?.takeIf { it >= 0.0 }
-                    ?: extractFirstNumber(p["packageFee"].asStr, 1.0)
-                val inStock = (p["stockCount"].asInt ?: 1) > 0
-                val isMultiSpec = (p["showMultiSpec"].asBool == true) ||
-                    (p["isMultiSpec"].asBool == true) ||
-                    (p["multiSpec"].asBool == true) ||
-                    (p["spuType"].asInt ?: 0) > 1 ||
-                    (p["buttonText"].asStr?.contains("规格") == true)
+        fun extractJdPrice(obj: JsonObject, fallback: Double = 0.0): Double {
+            val direct = obj["realTimePrice"].asStr
+                ?: obj["handPrice"].asStr
+                ?: obj["jdPrice"].asStr
+                ?: obj["price"].asStr
+                ?: obj["majorPrice"].asObj?.get("price").asStr
+                ?: obj["priceInfo"].asObj?.get("price").asStr
+                ?: obj["salePrice"].asStr
+            val parsed = extractFirstNumber(direct, 0.0)
+            if (parsed > 0.0) return parsed
+            return obj["realTimePrice"].asDbl?.takeIf { it > 0.0 }
+                ?: obj["handPrice"].asDbl?.takeIf { it > 0.0 }
+                ?: obj["jdPrice"].asDbl?.takeIf { it > 0.0 }
+                ?: obj["price"].asDbl?.takeIf { it > 0.0 }
+                ?: fallback
+        }
 
-                val attrTexts = mutableListOf<String>()
-                p["spec"].asStr?.let { attrTexts.add(it) }
-                p["skuSpec"].asStr?.let { attrTexts.add(it) }
-                p["funcIndicatrix"].asStr?.let { attrTexts.add(it) }
-                p["skuDesc"].asStr?.let { attrTexts.add(it) }
-                p["saleAttrList"].asArr?.forEach { aEl ->
-                    val ao = aEl.asObj ?: return@forEach
-                    ao["attrVal"].asStr?.let { attrTexts.add(it) }
-                    ao["attrName"].asStr?.let { attrTexts.add(it) }
-                    ao["saleAttrValues"].asArr?.forEach { vEl ->
-                        vEl.asObj?.get("attrValueName").asStr?.let { attrTexts.add(it) }
-                    }
-                }
-                val rawSpec = attrTexts.distinct().joinToString(" ").trim()
+        fun parseSingleProd(p: JsonObject, catName: String) {
+            val skuId = p["skuId"].asStr ?: p["id"].asStr ?: return
+            val name = (p["skuName"].asStr ?: p["name"].asStr ?: p["wareName"].asStr)?.trim() ?: return
+            if (name.length < 2) return
+            val jdImg = normalizeImageUrl(p["imgUrl"].asStr ?: p["imageUrl"].asStr ?: p["picUrl"].asStr ?: p["img"].asStr)
+            val basePrice = extractJdPrice(p, 0.0)
+            val orig = extractFirstNumber(
+                p["basicPrice"].asStr ?: p["originPrice"].asStr ?: p["linePrice"].asStr,
+                basePrice
+            )
+            val pkgFee = p["packageFee"].asDbl?.takeIf { it >= 0.0 }
+                ?: extractFirstNumber(p["packageFee"].asStr, 1.0)
+            val inStock = (p["stockCount"].asInt ?: 1) > 0 && (p["stockState"].asInt ?: 1) != 0
+            val isMultiSpec = (p["showMultiSpec"].asBool == true) ||
+                (p["isMultiSpec"].asBool == true) ||
+                (p["multiSpec"].asBool == true) ||
+                (p["spuType"].asInt ?: 0) > 1 ||
+                (p["buttonText"].asStr?.contains("规格") == true)
 
-                // 若该商品直接携带多规格子 SKU 列表，自动拆成独立杯型条目
-                val childSkus = p["skuList"].asArr ?: p["childSkuList"].asArr
-                if (childSkus != null && childSkus.size > 1) {
-                    var addedChild = false
-                    childSkus.forEachIndexed { cIdx, cEl ->
-                        val co = cEl.asObj ?: return@forEachIndexed
-                        val cSkuId = co["skuId"].asStr ?: "${skuId}_$cIdx"
-                        if (!seen.add(cSkuId)) return@forEachIndexed
-                        val cName = co["skuName"].asStr?.trim() ?: name
-                        val cSpecRaw = listOfNotNull(co["spec"].asStr, co["skuSpec"].asStr, co["attrDesc"].asStr).joinToString(" ").trim()
-                        val cSpecLabel = extractSpecLabel(cName, cSpecRaw)
-                        val cPrice = extractFirstNumber(
-                            co["realTimePrice"].asStr ?: co["handPrice"].asStr ?: co["jdPrice"].asStr ?: co["price"].asStr,
-                            basePrice
-                        )
-                        if (cPrice > 0) {
-                            addedChild = true
-                            dishes.add(
-                                PlatformDish(
-                                    platform = "jd",
-                                    skuId = cSkuId,
-                                    spuId = p["spuId"].asStr ?: skuId,
-                                    name = if (cSpecLabel.isNotBlank() && !cName.contains(cSpecLabel)) "$cName（$cSpecLabel）" else cName,
-                                    category = catName,
-                                    price = cPrice,
-                                    originalPrice = max(extractFirstNumber(co["basicPrice"].asStr, cPrice), cPrice),
-                                    packageFee = co["packageFee"].asDbl?.takeIf { it >= 0.0 }
-                                        ?: extractFirstNumber(co["packageFee"].asStr, pkgFee),
-                                    inStock = (co["stockCount"].asInt ?: 1) > 0,
-                                    specLabel = cSpecLabel,
-                                    rawSpec = cSpecRaw.ifBlank { rawSpec },
-                                    hasMultiSpec = true,
-                                    imageUrl = normalizeImageUrl(co["imgUrl"].asStr).ifBlank { jdImg }
-                                )
-                            )
-                        }
-                    }
-                    if (addedChild) continue
-                }
-
-                if (!seen.add(skuId)) continue
-                if (basePrice > 0) {
-                    dishes.add(
-                        PlatformDish(
-                            platform = "jd",
-                            skuId = skuId,
-                            spuId = p["spuId"].asStr,
-                            name = name,
-                            category = catName,
-                            price = basePrice,
-                            originalPrice = max(orig, basePrice),
-                            packageFee = pkgFee,
-                            inStock = inStock,
-                            specLabel = extractSpecLabel(name, rawSpec),
-                            rawSpec = rawSpec,
-                            hasMultiSpec = isMultiSpec,
-                            imageUrl = jdImg
-                        )
-                    )
+            val attrTexts = mutableListOf<String>()
+            p["spec"].asStr?.let { attrTexts.add(it) }
+            p["skuSpec"].asStr?.let { attrTexts.add(it) }
+            p["funcIndicatrix"].asStr?.let { attrTexts.add(it) }
+            p["skuDesc"].asStr?.let { attrTexts.add(it) }
+            p["saleAttrList"].asArr?.forEach { aEl ->
+                val ao = aEl.asObj ?: return@forEach
+                ao["attrVal"].asStr?.let { attrTexts.add(it) }
+                ao["attrName"].asStr?.let { attrTexts.add(it) }
+                ao["saleAttrValues"].asArr?.forEach { vEl ->
+                    vEl.asObj?.get("attrValueName").asStr?.let { attrTexts.add(it) }
                 }
             }
+            val rawSpec = attrTexts.distinct().joinToString(" ").trim()
+
+            // 若该商品直接携带多规格子 SKU 列表，自动拆成独立杯型条目
+            val childSkus = p["skuList"].asArr ?: p["childSkuList"].asArr
+            if (childSkus != null && childSkus.size > 1) {
+                var addedChild = false
+                childSkus.forEachIndexed { cIdx, cEl ->
+                    val co = cEl.asObj ?: return@forEachIndexed
+                    val cSkuId = co["skuId"].asStr ?: "${skuId}_$cIdx"
+                    if (!seen.add(cSkuId)) return@forEachIndexed
+                    val cName = (co["skuName"].asStr ?: co["name"].asStr)?.trim() ?: name
+                    val cSpecRaw = listOfNotNull(co["spec"].asStr, co["skuSpec"].asStr, co["attrDesc"].asStr).joinToString(" ").trim()
+                    val cSpecLabel = extractSpecLabel(cName, cSpecRaw)
+                    val cPrice = extractJdPrice(co, basePrice)
+                    if (cPrice > 0) {
+                        addedChild = true
+                        dishes.add(
+                            PlatformDish(
+                                platform = "jd",
+                                skuId = cSkuId,
+                                spuId = p["spuId"].asStr ?: skuId,
+                                name = if (cSpecLabel.isNotBlank() && !cName.contains(cSpecLabel)) "$cName（$cSpecLabel）" else cName,
+                                category = catName,
+                                price = cPrice,
+                                originalPrice = max(extractFirstNumber(co["basicPrice"].asStr, cPrice), cPrice),
+                                packageFee = co["packageFee"].asDbl?.takeIf { it >= 0.0 }
+                                    ?: extractFirstNumber(co["packageFee"].asStr, pkgFee),
+                                inStock = (co["stockCount"].asInt ?: 1) > 0,
+                                specLabel = cSpecLabel,
+                                rawSpec = cSpecRaw.ifBlank { rawSpec },
+                                hasMultiSpec = true,
+                                imageUrl = normalizeImageUrl(co["imgUrl"].asStr).ifBlank { jdImg }
+                            )
+                        )
+                    }
+                }
+                if (addedChild) return
+            }
+
+            if (!seen.add(skuId)) return
+            if (basePrice > 0) {
+                dishes.add(
+                    PlatformDish(
+                        platform = "jd",
+                        skuId = skuId,
+                        spuId = p["spuId"].asStr,
+                        name = name,
+                        category = catName,
+                        price = basePrice,
+                        originalPrice = max(orig, basePrice),
+                        packageFee = pkgFee,
+                        inStock = inStock,
+                        specLabel = extractSpecLabel(name, rawSpec),
+                        rawSpec = rawSpec,
+                        hasMultiSpec = isMultiSpec,
+                        imageUrl = jdImg
+                    )
+                )
+            }
         }
+
+        // 递归兼容 shop_bpaas_prodlist（body 数组）与新版 shop_bpaas_prodlist_batch（result/body 对象多层嵌套）
+        fun walk(el: JsonElement, currentCat: String, depth: Int) {
+            if (depth > 10 || dishes.size >= 300) return
+            when (el) {
+                is JsonArray -> el.forEach { walk(it, currentCat, depth + 1) }
+                is JsonObject -> {
+                    val nextCat = (el["cateName"].asStr
+                        ?: el["catName"].asStr
+                        ?: el["categoryName"].asStr
+                        ?: el["title"].asStr?.takeIf { it.length in 2..16 }
+                        ?: currentCat).ifBlank { "门店商品" }
+
+                    val prodArr = el["prodList"].asArr
+                        ?: el["productList"].asArr
+                        ?: el["productVOList"].asArr
+                        ?: el["wareList"].asArr
+                    if (prodArr != null) {
+                        prodArr.forEach { pEl ->
+                            pEl.asObj?.let { parseSingleProd(it, nextCat) }
+                        }
+                    } else if (el["skuId"].asStr != null && (el["skuName"].asStr != null || el["wareName"].asStr != null)) {
+                        parseSingleProd(el, nextCat)
+                    }
+
+                    for ((k, v) in el) {
+                        if (k == "prodList" || k == "productList" || k == "productVOList" || k == "wareList") continue
+                        if (v is JsonObject || v is JsonArray) {
+                            walk(v, nextCat, depth + 1)
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+
+        walk(root, "门店商品", 0)
         return dishes
     }
 
