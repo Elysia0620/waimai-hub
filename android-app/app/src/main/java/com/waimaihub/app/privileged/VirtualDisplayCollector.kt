@@ -301,7 +301,7 @@ object VirtualDisplayCollector {
 
                 // 等待门店页首屏渲染与 LSPosed 直读流稳定（美团/饿了么约 2~3.5s，京东等自动分类步进收齐多批 prodlist_batch）
                 var fastLspCaptured = false
-                val targetWaitMs = if (lsposedActive && platform == "jd") 8200L else if (lsposedActive) 4500L else 2800L
+                val targetWaitMs = if (lsposedActive && platform == "jd") 10500L else if (lsposedActive) 4500L else 2800L
                 val waitDeadline = System.currentTimeMillis() + targetWaitMs
                 var lastDishCnt = beforeCount
                 var lastChangeAt = System.currentTimeMillis()
@@ -363,6 +363,7 @@ object VirtualDisplayCollector {
                     }
                 )
             } finally {
+                OfficialAppCompanionStore.clearActiveRelay()
                 session.close()
                 // 清理完毕后若目标 App 仍在后台副屏遗留进程，不动主屏焦点
                 if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {

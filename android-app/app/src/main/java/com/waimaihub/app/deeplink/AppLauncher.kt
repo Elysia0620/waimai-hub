@@ -121,8 +121,8 @@ object AppLauncher {
                 } else ""
                 val msstoreUrl = baseMsstore?.let { u ->
                     if (hashGeo.isNotBlank() && !u.contains("_wmlat=")) {
-                        val sep = if (u.contains("?")) "" else "?"
-                        if (sep.isEmpty()) "$u$hashGeo" else "$u?${hashGeo.removePrefix("&")}"
+                        val sep = if (u.contains("?")) "&" else "?"
+                        "$u$sep${hashGeo.removePrefix("&")}"
                     } else u
                 }
                 if (!msstoreUrl.isNullOrBlank()) {

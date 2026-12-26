@@ -35,6 +35,7 @@ data class CompanionShopSnapshot(
     val fullReductions: List<FullReductionRule> = emptyList(),
     val coupons: List<CouponCandidate> = emptyList(),
     val dishes: List<PlatformDish> = emptyList(),
+    val fullMenu: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -177,7 +178,8 @@ object OfficialAppCompanionStore {
         promoTags: List<String>,
         fullReductions: List<FullReductionRule>,
         coupons: List<CouponCandidate>,
-        observedDishes: List<PlatformDish>
+        observedDishes: List<PlatformDish>,
+        isFullMenuSample: Boolean = false
     ) {
         if (observedDishes.isEmpty() && detectedShopName.isNullOrBlank()) return
         val now = System.currentTimeMillis()
@@ -248,6 +250,7 @@ object OfficialAppCompanionStore {
             fullReductions = mergedFr,
             coupons = mergedCp,
             dishes = mergedDishMap.values.take(260),
+            fullMenu = prev?.fullMenu == true || isFullMenuSample,
             updatedAt = now
         )
         storeMap[key] = updated

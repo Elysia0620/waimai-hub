@@ -915,11 +915,11 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         if(tops.every(function(x){return Math.abs(x-tp)>20;})){tops.push(tp);uniq.push(cands[i]);}
                       }
                       uniq.sort(function(a,b){return a.getBoundingClientRect().top-b.getBoundingClientRect().top;});
-                      if(step<uniq.length&&step<=6){
+                      if(step<uniq.length&&step<=8){
                         var el=uniq[step];
                         try{el.click();}catch(e){}
                         step++;
-                        setTimeout(tick,950);
+                        setTimeout(tick,850);
                       }
                     }catch(e){}
                   };

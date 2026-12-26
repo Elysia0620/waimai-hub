@@ -177,7 +177,8 @@ class LocalWebViewEngine(
 
         // 0. 若伴侣 / LSPosed 仓库内已有该门店最新收录（>=10 道），零延迟直接复用
         val existingSnap = OfficialAppCompanionStore.findMatchingShop(platform, shopName)
-        if (existingSnap != null && existingSnap.dishes.size >= 10) {
+        val minCachedForShortcut = if (platform == "jd") 20 else 10
+        if (existingSnap != null && existingSnap.fullMenu && existingSnap.dishes.size >= minCachedForShortcut) {
             val note = "${platformCn(platform)}命中 LSPosed/官方伴侣缓存（${existingSnap.dishes.size} 项，0风控）"
             pNotes.add(note)
             return true to existingSnap.dishes

@@ -185,7 +185,8 @@ class XposedBridgeProvider : ContentProvider() {
                             promoTags = (listOf("LSPosed直读") + parsed.poiDiscountTexts.filter { it.length <= 18 }).distinct().take(8),
                             fullReductions = fr,
                             coupons = cp,
-                            observedDishes = parsed.dishes
+                            observedDishes = parsed.dishes,
+                            isFullMenuSample = true
                         )
                         Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
@@ -223,7 +224,8 @@ class XposedBridgeProvider : ContentProvider() {
                             promoTags = listOf("LSPosed直读"),
                             fullReductions = emptyList(),
                             coupons = emptyList(),
-                            observedDishes = parsed.dishes
+                            observedDishes = parsed.dishes,
+                            isFullMenuSample = true
                         )
                         Log.i(TAG, "LSPosed ingested Eleme menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
@@ -292,13 +294,23 @@ class XposedBridgeProvider : ContentProvider() {
                                 promoTags = listOf("LSPosed直读"),
                                 fullReductions = emptyList(),
                                 coupons = emptyList(),
-                                observedDishes = dishes
+                                observedDishes = dishes,
+                                isFullMenuSample = true
                             )
                             Log.i(TAG, "LSPosed ingested JD menu: ${dishes.size} dishes (shop=$name)")
                         }
                     }
                 } else if (kind == "search") {
                     val (shops, _) = PlatformParsers.parseJdSearch(rawJson)
+                    val curGeo = context?.applicationContext?.let { XposedStatusBridge.getCurrentGeo(it) } ?: (0.0 to 0.0)
+                    val userOutsideBeijing = (curGeo.first != 0.0 || curGeo.second != 0.0) &&
+                        !(curGeo.first in 39.0..41.1 && curGeo.second in 115.4..117.6)
+                    val bjHint = Regex("北京|东城区|西城区|朝阳|海淀|三里屯|酒仙桥|望京|丰台")
+                    val bjCount = shops.count { s -> bjHint.containsMatchIn(s.shopName + " " + s.address.orEmpty()) }
+                    if (userOutsideBeijing && shops.isNotEmpty() && bjCount * 2 >= shops.size) {
+                        Log.w(TAG, "Dropped off-city JD search batch ($bjCount/${shops.size} Beijing shops while userGeo=${curGeo.first},${curGeo.second})")
+                        return
+                    }
                     if (shops.isNotEmpty()) {
                         OfficialAppCompanionStore.recordSearchCandidates("jd", activeKw, shops, "lsposed")
                         Log.i(TAG, "LSPosed ingested JD search: ${shops.size} shops (kw=$activeKw)")
