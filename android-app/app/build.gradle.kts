@@ -13,8 +13,8 @@ android {
         applicationId = "com.waimaihub.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "1.4.4"
+        versionCode = 24
+        versionName = "1.4.5"
     }
 
     signingConfigs {

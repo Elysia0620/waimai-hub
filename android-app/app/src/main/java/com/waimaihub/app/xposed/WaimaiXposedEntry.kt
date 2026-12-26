@@ -473,7 +473,8 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 }
                 var sendCap=function(u,b){
                   try{
-                    if(!b||b.length<80)return;
+                    var isDiag=String(u||'').indexOf('__DIAG__')===0;
+                    if(!b||(!isDiag&&b.length<80))return;
                     var t=b.trim();
                     if(!(t[0]==='{'||t[0]==='['||/^[a-zA-Z0-9_${'$'}]+\s*\(\s*[\{\[]/.test(t)))return;
                     var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,1500000);
@@ -493,11 +494,40 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                   }
                   if('${platform}'==='jd' && !userInBj && !window.__WM_XP_STR__){
                     Object.defineProperty(window,'__WM_XP_STR__',{value:true,enumerable:false,configurable:true});
+                    // 清理京东默认北京 ipLoc-djd=1-72-... Cookie 及本地缓存的北京默认地址，防止 hour.jd.com 沿用 1-72-55674-0
+                    try{
+                      var hadBjCk=!!(document.cookie && /ipLoc-djd=1[-_]72/.test(document.cookie));
+                      if(hadBjCk){
+                        document.cookie='ipLoc-djd=; path=/; domain=.jd.com; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+                        document.cookie='ipLoc-djd=; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+                      }
+                      var clearedLs=[];
+                      var cleanSt=function(st,pfx){
+                        try{
+                          if(!st)return;
+                          for(var si=st.length-1;si>=0;si--){
+                            var sk=st.key(si);
+                            if(!sk)continue;
+                            var sv=String(st.getItem(sk)||'');
+                            if(/1[-_]72[-_]55674|39\.944|朝阳区/.test(sv)){
+                              st.removeItem(sk);
+                              clearedLs.push(pfx+sk);
+                            }
+                          }
+                        }catch(e){}
+                      };
+                      cleanSt(window.localStorage,'L:');
+                      cleanSt(window.sessionStorage,'S:');
+                      if(hadBjCk||clearedLs.length){
+                        sendCap('__DIAG__:CLEAN',JSON.stringify({hadBjCk:hadBjCk,cleared:clearedLs.slice(0,12)}));
+                      }
+                    }catch(e){}
                     var origStr=JSON.stringify;
                     var latKeys=['latitude','lat','userLat','geoLat','lbsLat'];
                     var lngKeys=['longitude','lng','lon','userLng','geoLng','lbsLng'];
                     var isBj=function(la,lo){var a=Number(la),o=Number(lo);return isFinite(a)&&isFinite(o)&&a>39.4&&a<40.6&&o>115.7&&o<117.2;};
                     var isEmptyC=function(v){return v===null||v===undefined||v===''||Number(v)===0;};
+                    var isBjArea=function(v){return typeof v==='string' && /^1[-_]72/.test(v);};
                     var patchObj=function(obj,d){
                       if(!obj||typeof obj!=='object'||Array.isArray(obj)||d>4)return obj;
                       var laK=null,loK=null;
@@ -509,11 +539,17 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         cp[laK]=typeof obj[laK]==='string'?String(wmLat):wmLat;
                         cp[loK]=typeof obj[loK]==='string'?String(wmLng):wmLng;
                         if('geo' in cp)delete cp.geo;
+                        if('area' in cp && isBjArea(cp.area))delete cp.area;
+                        if('posAreaId' in cp && isBjArea(cp.posAreaId))delete cp.posAreaId;
+                        if('areaCode' in cp && isBjArea(cp.areaCode))delete cp.areaCode;
                         if('cityName' in cp && /北京/.test(String(cp.cityName)))cp.cityName='';
                         if('city' in cp && /北京/.test(String(cp.city)))cp.city='';
                         if('cityId' in cp && (String(cp.cityId)==='1'||String(cp.cityId)==='72'))delete cp.cityId;
-                        if('areaCode' in cp && /^1_/.test(String(cp.areaCode)))delete cp.areaCode;
                         if('addressId' in cp)delete cp.addressId;
+                      } else if(('area' in obj && isBjArea(obj.area)) || ('posAreaId' in obj && isBjArea(obj.posAreaId))){
+                        cp=Object.assign({},obj);
+                        if('area' in cp && isBjArea(cp.area))delete cp.area;
+                        if('posAreaId' in cp && isBjArea(cp.posAreaId))delete cp.posAreaId;
                       }
                       var src=cp||obj;
                       var ks=Object.keys(src);
@@ -574,7 +610,14 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                           sendCap('__DIAG__:'+u,JSON.stringify({via:'fetch',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(bRaw)}));
                         }
                         return of.apply(this,arguments).then(function(res){
-                          if(matchUrl(u)){res.clone().text().then(function(txt){sendCap(u,txt);}).catch(function(){});}
+                          if(matchUrl(u)||/search_lbsChannelSearch/i.test(u)){
+                            res.clone().text().then(function(txt){
+                              if(/search_lbsChannelSearch/i.test(u)){
+                                sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'fetch',st:res.status,len:(txt||'').length,head:(txt||'').slice(0,280)}));
+                              }
+                              if(matchUrl(u))sendCap(u,txt);
+                            }).catch(function(){});
+                          }
                           return res;
                         });
                       };
@@ -588,7 +631,22 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         if(/search_lbsChannelSearch/i.test(u)){
                           sendCap('__DIAG__:'+u,JSON.stringify({via:'xhr',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(body)}));
                         }
-                        this.addEventListener('load',function(){try{if(matchUrl(u))sendCap(u,this.responseText||'');}catch(e){}});
+                        this.addEventListener('load',function(){
+                          try{
+                            var rt=this.responseText||'';
+                            if(/search_lbsChannelSearch/i.test(u)){
+                              sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'xhr',st:this.status,len:rt.length,head:rt.slice(0,280)}));
+                            }
+                            if(matchUrl(u))sendCap(u,rt);
+                          }catch(e){}
+                        });
+                        this.addEventListener('error',function(){
+                          try{
+                            if(/search_lbsChannelSearch/i.test(u)){
+                              sendCap('__DIAG__:ERR:'+u,JSON.stringify({via:'xhr',st:this.status}));
+                            }
+                          }catch(e){}
+                        });
                         return os.apply(this,arguments);
                       };
                     }
@@ -652,7 +710,8 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
 
     private fun inspectAndForward(platform: String, raw: String, urlHint: String = "") {
         val len = raw.length
-        if (len < 60 || len > 2_000_000) return
+        val isDiag = urlHint.startsWith("__DIAG__:")
+        if ((!isDiag && len < 60) || len > 2_000_000) return
         val trimmedStart = raw.firstOrNull { !it.isWhitespace() } ?: return
         if (trimmedStart != '{' && trimmedStart != '[') return
 

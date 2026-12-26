@@ -94,6 +94,9 @@ class XposedBridgeProvider : ContentProvider() {
                     return Bundle().apply { putBoolean("ok", true) }
                 }
                 if (platform.isBlank() || payload.length < 200) {
+                    if (payload.isNotBlank()) {
+                        Log.i(TAG, "SHORT [$platform/$kind] len=${payload.length} url=${urlHint.take(70)} body=${payload.take(180)}")
+                    }
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 XposedStatusBridge.recordActivity(appCtx, caller, isDataPacket = true)
