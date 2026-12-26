@@ -80,6 +80,7 @@ import com.waimaihub.app.model.AggregatedShop
 import com.waimaihub.app.model.CartPlatformSku
 import com.waimaihub.app.model.CompareQuoteResponse
 import com.waimaihub.app.model.GeoLocation
+import com.waimaihub.app.model.PlatformAuthState
 import com.waimaihub.app.model.PlatformQuoteResult
 import com.waimaihub.app.model.PlatformStageStatus
 import com.waimaihub.app.model.SelectedCartItem
