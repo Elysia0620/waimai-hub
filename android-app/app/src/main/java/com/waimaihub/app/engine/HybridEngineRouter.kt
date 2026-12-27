@@ -198,7 +198,7 @@ class LocalWebViewEngine(
             venderId = cached.venderId,
             shopUrl = cached.shopUrl,
             deepLink = cached.deepLink,
-            swipePages = if (platform == "meituan") 4 else if (isLsp) 2 else 3,
+            swipePages = if (platform == "meituan") 6 else if (isLsp) 2 else 3,
             lsposedActive = isLsp,
             lat = pool.currentLat,
             lng = pool.currentLng

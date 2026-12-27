@@ -350,7 +350,7 @@ object VirtualDisplayCollector {
                 }
 
                 if (!fastLspCaptured) {
-                    repeat(swipePages.coerceIn(1, 4)) {
+                    repeat(swipePages.coerceIn(1, 6)) {
                         PrivilegedShell.runWithBackend(
                             backend,
                             "input -d $displayId swipe 540 1760 540 760 320",
