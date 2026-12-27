@@ -342,7 +342,7 @@ class WaimaiCompanionService : AccessibilityService() {
                 if (ok) return true
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                return editNode.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+                return editNode.performAction(0x1020034) // ACTION_IME_ENTER
             }
             return false
         } finally {
