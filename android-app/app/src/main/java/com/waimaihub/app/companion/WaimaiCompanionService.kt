@@ -54,6 +54,19 @@ class WaimaiCompanionService : AccessibilityService() {
         }
 
         /**
+         * 在目标虚拟屏的原生搜索输入页（如美团 SearchGuideActivity 的 EditText）直接通过无障碍节点写入关键词并点「搜索」，
+         * 不依赖软键盘（中文可写、跨屏有效、不弹主屏输入法、零 H5 请求）。
+         */
+        fun submitNativeSearchOnActiveVd(platform: String, keyword: String): Boolean {
+            val svc = activeInstance ?: return false
+            val pkgs = PLATFORM_TO_PACKAGES[platform] ?: return false
+            for (pkg in pkgs) {
+                runCatching { if (svc.submitSearchOnTargetVd(pkg, keyword)) return true }
+            }
+            return false
+        }
+
+        /**
          * 供 Tier 3/2/1（无 LSPosed 的纯虚拟屏模式）主动扫描后台虚拟屏中的官方 App 搜索结果列表。
          */
         fun triggerSearchScan(platform: String, keyword: String): List<PlatformShopCandidate> {
@@ -284,6 +297,58 @@ class WaimaiCompanionService : AccessibilityService() {
             OfficialAppCompanionStore.recordSearchCandidates(platform, keyword, result, "accessibility")
         }
         return result
+    }
+
+    private fun submitSearchOnTargetVd(pkg: String, keyword: String): Boolean {
+        val (root, _, screenHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return false
+        val allNodes = ArrayList<AccessibilityNodeInfo>(160)
+        fun walk(n: AccessibilityNodeInfo?) {
+            if (n == null || allNodes.size >= 160) return
+            allNodes.add(n)
+            for (i in 0 until n.childCount) {
+                walk(runCatching { n.getChild(i) }.getOrNull())
+            }
+        }
+        try {
+            walk(root)
+            val editNode = allNodes.filter { n ->
+                val cn = n.className?.toString().orEmpty()
+                (n.isEditable || cn.contains("EditText")) && n.isEnabled
+            }.maxByOrNull { n ->
+                val r = Rect(); n.getBoundsInScreen(r)
+                r.width().coerceAtLeast(0) * (if (r.top < screenHeight * 0.3) 2 else 1)
+            } ?: return false
+
+            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = android.os.Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, keyword)
+            }
+            val setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!setOk) return false
+
+            // 优先点击搜索页右上/输入框右侧的「搜索」按钮，其次回退 ACTION_IME_ENTER
+            val clickBtn = allNodes.firstOrNull { n ->
+                val t = (n.text?.toString() ?: n.contentDescription?.toString() ?: "").trim()
+                val r = Rect(); n.getBoundsInScreen(r)
+                t in setOf("搜索", "搜一下", "Search") && r.top in 0..(screenHeight * 0.22).toInt() && n.isEnabled
+            }
+            if (clickBtn != null) {
+                var target: AccessibilityNodeInfo? = clickBtn
+                repeat(3) {
+                    if (target?.isClickable == true) return@repeat
+                    target = runCatching { target?.parent }.getOrNull()
+                }
+                val ok = (if (target?.isClickable == true) target else clickBtn).performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                if (ok) return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                return editNode.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+            }
+            return false
+        } finally {
+            for (n in allNodes) runCatching { n.recycle() }
+            runCatching { root.recycle() }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {

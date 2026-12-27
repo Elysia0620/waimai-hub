@@ -212,6 +212,21 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         //     响应类是 com.sankuai.meituan.retrofit2.ResponseBody 与 com.dianping.nvnetwork.Response，
         //     不经过标准 okhttp3.ResponseBody 或 org.json.JSONObject，因此此前 LSPosed 一条 native 菜单都没抓到。
         if (platform == "meituan") {
+            // 虚拟屏内的输入框禁止弹软键盘（副屏 EditText.requestFocus 会触发主屏 IME 弹窗与焦点抢占，软键盘也根本投不到副屏）
+            runCatching {
+                val immCls = android.view.inputmethod.InputMethodManager::class.java
+                val immHook = object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val view = param.args.firstOrNull() as? android.view.View ?: return
+                        if (isViewOnVirtualDisplay(view)) {
+                            param.result = false
+                        }
+                    }
+                }
+                immCls.declaredMethods.filter { it.name == "showSoftInput" }.forEach { m ->
+                    runCatching { XposedBridge.hookMethod(m, immHook) }
+                }
+            }
             runCatching {
                 val mtBody = XposedHelpers.findClassIfExists("com.sankuai.meituan.retrofit2.ResponseBody", cl)
                 if (mtBody != null) {

@@ -63,7 +63,7 @@ object AppLauncher {
             "meituan" -> {
                 // 首选原生外卖搜店路由 /takeout/poi/search（原生接口 v11/search/globalpage 由 NVNetwork/Retrofit 钩子直读，零 H5 请求）；
                 // 不再回退到到店团购 foodsearch（避免误进 SearchActivity 非外卖店列表）
-                add("imeituan://www.meituan.com/takeout/poi/search?keyword=$enc&key_word=$enc$hashGeo")
+                add("imeituan://www.meituan.com/takeout/poi/search?keyword=$enc&key_word=$enc&openKeyboard=false&popup_keyboard=false$hashGeo")
                 val h5Search = "https://h5.waimai.meituan.com/waimai/mindex/searchresults?keyword=$enc$hashGeo"
                 add("imeituan://www.meituan.com/web?url=${java.net.URLEncoder.encode(h5Search, "UTF-8")}")
             }

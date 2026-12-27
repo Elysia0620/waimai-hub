@@ -164,11 +164,26 @@ object VirtualDisplayCollector {
 
                 var resultList: List<PlatformShopCandidate> = emptyList()
                 var source = "none"
-                val maxWaitMs = if (lsposedActive && platform == "jd") 9500L else if (lsposedActive) 7800L else 5400L
+                val maxWaitMs = when {
+                    lsposedActive && platform == "jd" -> 9500L
+                    lsposedActive && platform == "meituan" -> 9600L
+                    lsposedActive -> 7800L
+                    else -> 5400L
+                }
                 val deadline = System.currentTimeMillis() + maxWaitMs
                 var a11yTried = false
+                var mtNativeSubmitAttempts = 0
 
                 while (System.currentTimeMillis() < deadline) {
+                    // 美团原生 /takeout/poi/search 落在 SearchGuideActivity，需在副屏原生 EditText 写入关键词并触发搜索（全程 0 H5、不弹输入法）
+                    if (platform == "meituan") {
+                        val elapsedBefore = System.currentTimeMillis() - sinceMs
+                        if ((mtNativeSubmitAttempts == 0 && elapsedBefore >= 1900L) ||
+                            (mtNativeSubmitAttempts == 1 && elapsedBefore >= 4200L && resultList.isEmpty())) {
+                            mtNativeSubmitAttempts++
+                            runCatching { WaimaiCompanionService.submitNativeSearchOnActiveVd(platform, keyword) }
+                        }
+                    }
                     val lspBatch = OfficialAppCompanionStore.getSearchCandidatesSince(platform, sinceMs)
                     if (lspBatch != null && lspBatch.candidates.isNotEmpty()) {
                         resultList = lspBatch.candidates
