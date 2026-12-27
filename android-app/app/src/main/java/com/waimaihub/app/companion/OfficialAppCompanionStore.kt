@@ -43,6 +43,7 @@ data class ActiveRelayTarget(
     val platform: String,
     val shopName: String,
     val shopId: String? = null,
+    val displayId: Int = -1,
     val startedAt: Long = System.currentTimeMillis()
 )
 
@@ -99,12 +100,14 @@ object OfficialAppCompanionStore {
         }
     }
 
-    fun setActiveRelay(platform: String, shopName: String, shopId: String? = null) {
+    private val activeSearchDisplayIds = ConcurrentHashMap<String, Int>()
+
+    fun setActiveRelay(platform: String, shopName: String, shopId: String? = null, displayId: Int = -1) {
         if (shopName.isBlank()) {
             _activeRelay.value = null
             return
         }
-        _activeRelay.value = ActiveRelayTarget(platform = platform, shopName = shopName.trim(), shopId = shopId)
+        _activeRelay.value = ActiveRelayTarget(platform = platform, shopName = shopName.trim(), shopId = shopId, displayId = displayId)
     }
 
     fun consumeRelayIfExpired() {
@@ -118,16 +121,31 @@ object OfficialAppCompanionStore {
         _activeRelay.value = null
     }
 
-    fun setActiveSearch(platform: String, keyword: String) {
+    fun setActiveSearch(platform: String, keyword: String, displayId: Int = -1) {
         val clean = keyword.trim()
-        if (clean.isBlank()) activeSearchKeywords.remove(platform)
-        else activeSearchKeywords[platform] = clean
+        if (clean.isBlank()) {
+            activeSearchKeywords.remove(platform)
+            activeSearchDisplayIds.remove(platform)
+        } else {
+            activeSearchKeywords[platform] = clean
+            if (displayId > 0) activeSearchDisplayIds[platform] = displayId
+        }
     }
 
     fun getActiveSearchKeyword(platform: String): String = activeSearchKeywords[platform].orEmpty()
 
     fun clearActiveSearch(platform: String) {
         activeSearchKeywords.remove(platform)
+        activeSearchDisplayIds.remove(platform)
+    }
+
+    /** 当前平台正在采集的后台虚拟屏 displayId（>0 时无障碍只准读这块屏，严禁串读主屏或其他虚拟屏窗口） */
+    fun getActiveVdDisplayId(platform: String): Int? {
+        val now = System.currentTimeMillis()
+        val relay = _activeRelay.value?.takeIf {
+            it.platform == platform && it.displayId > 0 && now - it.startedAt <= RELAY_TTL_MS
+        }
+        return relay?.displayId ?: activeSearchDisplayIds[platform]?.takeIf { it > 0 }
     }
 
     fun recordSearchCandidates(
@@ -192,8 +210,9 @@ object OfficialAppCompanionStore {
             .maxByOrNull { it.updatedAt }
 
         val resolvedName = when {
-            !detectedShopName.isNullOrBlank() -> detectedShopName.trim()
+            // 接力采集（虚拟屏进店）期间，目标门店名由任务发起方指定，优先于无障碍从页面顶栏猜出的标题（顶栏可能误抓「联系商家」按钮或折叠态错位文本）
             relay != null -> relay.shopName
+            !detectedShopName.isNullOrBlank() -> detectedShopName.trim()
             recentSamePlatform != null -> recentSamePlatform.shopName
             else -> return
         }

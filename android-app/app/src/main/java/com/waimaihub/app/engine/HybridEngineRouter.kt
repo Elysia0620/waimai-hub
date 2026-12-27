@@ -198,7 +198,7 @@ class LocalWebViewEngine(
             venderId = cached.venderId,
             shopUrl = cached.shopUrl,
             deepLink = cached.deepLink,
-            swipePages = if (isLsp) 2 else 3,
+            swipePages = if (platform == "meituan") 4 else if (isLsp) 2 else 3,
             lsposedActive = isLsp,
             lat = pool.currentLat,
             lng = pool.currentLng
@@ -227,6 +227,12 @@ class LocalWebViewEngine(
                 diskCache.putPlatformMenu(cKey, snap.dishes, listOf(note), updatedShop)
             }
             return true to snap.dishes
+        }
+        if (platform == "meituan" && isVirtualDisplayPrimaryForPlatform("meituan")) {
+            // 美团全程锁定官方 App 虚拟屏：绝不自动回落 H5 菜单接口（openh5/v2/poi/food 高频调用是 Yoda 验证码的主要来源）
+            val fallbackDishes = snap?.dishes?.takeIf { it.isNotEmpty() } ?: cached.previewDishes
+            pNotes.add("美团官方App虚拟屏本轮暂未收齐，已保留当前 ${fallbackDishes.size} 道菜品（全程虚拟屏、0 H5请求，可点刷新重采）")
+            return true to fallbackDishes
         }
         if (isInRiskCooldown(platform)) {
             pNotes.add("${platformCn(platform)}处于 H5 冷却期，已保留已有菜品（可进官方 App 滑看秒同步）")
@@ -427,6 +433,8 @@ class LocalWebViewEngine(
                             usedVd && vdShops.isNotEmpty() -> vdShops to null
                             usedVd && !pool.hasLoginCookie("meituan") ->
                                 emptyList<PlatformShopCandidate>() to "美团虚拟屏暂未截获门店，请确认美团 App 已登录且定位开启（或关闭虚拟屏走 WebView）"
+                            usedVd ->
+                                emptyList<PlatformShopCandidate>() to "美团官方App虚拟屏本轮未截获门店，未自动请求 H5 防验证码（可稍后重试）"
                             else -> searchMeituan(kw)
                         }
                     }
@@ -1155,6 +1163,8 @@ class LocalWebViewEngine(
                                 mtList.addAll(vdMtDishes)
                             }
                             incompleteMeituanTags.remove(sid)
+                        } else if (isVirtualDisplayPrimaryForPlatform("meituan")) {
+                            pNotes.add("美团官方App虚拟屏本轮暂未收齐，已保留预览/伴侣菜品（已停用自动 H5 菜单补拉防验证码）")
                         } else if (isInRiskCooldown("meituan") || pool.isRiskPage("meituan")) {
                             markRiskCooldown("meituan")
                             pNotes.add("美团需要安全滑块验证：点「去美团验证」或切「官方App抄价（0风控）」即可补齐美团菜单")

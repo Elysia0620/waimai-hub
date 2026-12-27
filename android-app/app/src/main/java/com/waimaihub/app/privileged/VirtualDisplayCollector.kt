@@ -136,7 +136,7 @@ object VirtualDisplayCollector {
 
             val displayId = session.displayId
             val sinceMs = System.currentTimeMillis()
-            OfficialAppCompanionStore.setActiveSearch(platform, keyword)
+            OfficialAppCompanionStore.setActiveSearch(platform, keyword, displayId)
 
             try {
                 val links = AppLauncher.buildSearchDeepLinks(platform, keyword, lat, lng)
@@ -262,7 +262,7 @@ object VirtualDisplayCollector {
 
             val displayId = session.displayId
             val beforeCount = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
-            OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId)
+            OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId, displayId)
 
             try {
                 val launched = launchTargetOnDisplay(

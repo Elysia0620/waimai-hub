@@ -1524,7 +1524,7 @@ object PlatformParsers {
                         } else if (v is JsonPrimitive && v.isString) {
                             val s = v.content.trim()
                             if (s.length > 40 && (s.startsWith("{") || s.startsWith("[")) &&
-                                (s.contains("skuId") || s.contains("prodList") || s.contains("skuName"))
+                                (s.contains("skuId") || s.contains("prodList") || s.contains("skuName") || s.contains("prodName"))
                             ) {
                                 runCatching { json.parseToJsonElement(s) }.getOrNull()?.let { nested ->
                                     walk(nested, nextCat, depth + 1)

@@ -97,12 +97,17 @@ object HeadlessDisplayDaemon {
         surface: Surface
     ): VirtualDisplay? {
         // 1. 必须带 DESTROY_CONTENT_ON_REMOVAL：销毁虚拟屏时原地销毁副屏任务，彻底杜绝任务回迁顶到主屏 Display 0！
-        // 2. 严禁使用 OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED（在 RedMagicOS/部分 Android 17 ROM 上会与主屏电源控制器冲突导致假死）
-        val safeFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
+        // 2. OWN_DISPLAY_GROUP 仅在小米/HyperOS 开启：隔离 display group 后，美团 singleTask Yoda/Search 任务不会跨组迁回主屏 Display 0，
+        //    窗口焦点与 IME 焦点也独立于主屏；红魔 RedMagicOS / Android 17 曾因该 flag 假死（v1.3.7），其他品牌继续关闭。
+        val isXiaomi = android.os.Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)
+        var safeFlags = VIRTUAL_DISPLAY_FLAG_PUBLIC or
             VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
             VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
             VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
             VIRTUAL_DISPLAY_FLAG_TRUSTED
+        if (isXiaomi) {
+            safeFlags = safeFlags or VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
+        }
 
         val created = tryCreateViaDisplayManagerGlobal(width, height, dpi, surface, safeFlags)
         if (created != null && created.display.displayId > 0) return created

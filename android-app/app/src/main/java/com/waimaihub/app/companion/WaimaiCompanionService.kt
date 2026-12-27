@@ -80,7 +80,7 @@ class WaimaiCompanionService : AccessibilityService() {
         private val MIN_ORDER_RE = Regex("""起送\s*[¥￥]?\s*(\d+(?:\.\d+)?)|[¥￥]?\s*(\d+(?:\.\d+)?)\s*起送""")
         private val DELIVERY_RE = Regex("""(?:配送费?|运费)\s*(?:约)?\s*[¥￥]?\s*(\d+(?:\.\d+)?)""")
         private val SALES_OR_NOISE_RE = Regex(
-            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|点菜|点餐|商品|全部商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|超级会员|神券|红包|外卖|美团|美团外卖|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝|首页|订单|我的|补查|加载|调分店|全网比价|同款可比|按需加载).*"""
+            """^(月售|已售|好评|评分|点评|距您|距离|约\d+分钟|\d+分钟|选规格|加购|去结算|起送|配送|门店|评价|商家|联系商家|联系客服|商家信息|打电话|点菜|点餐|商品|全部商品|搜索|进店|领券|下单|热销|折扣|招牌|推荐|全部|购物车|已选|合计|预估|包装费|打包费|满\d+减\d+|店铺|超级吃货卡|超级会员|神券|红包|外卖|美团|美团外卖|饿了么|京东|秒送|闪购|自取|拼好饭|返回|分享|收藏|更多|客服|品牌|安心吃|极速退款|准时宝|首页|订单|我的|补查|加载|调分店|全网比价|同款可比|按需加载).*"""
         )
 
         fun componentName(context: Context): String {
@@ -144,6 +144,12 @@ class WaimaiCompanionService : AccessibilityService() {
         val bounds: Rect,
         val viewId: String,
         val depth: Int
+    )
+
+    private data class Quad(
+        val displayId: Int,
+        val area: Int,
+        val triple: Triple<AccessibilityNodeInfo, Int, Int>
     )
 
     private val worker = Executors.newSingleThreadExecutor()
@@ -316,11 +322,14 @@ class WaimaiCompanionService : AccessibilityService() {
     private fun resolveTargetRootAcrossDisplays(pkg: String): Triple<AccessibilityNodeInfo, Int, Int>? {
         val defaultW = resources.displayMetrics.widthPixels.coerceAtLeast(720)
         val defaultH = resources.displayMetrics.heightPixels.coerceAtLeast(1200)
+        val platform = PACKAGE_TO_PLATFORM[pkg].orEmpty()
+        val targetVdId = if (platform.isNotBlank()) OfficialAppCompanionStore.getActiveVdDisplayId(platform) else null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val allDisplays = runCatching { windowsOnAllDisplays }.getOrNull()
             if (allDisplays != null && allDisplays.size() > 0) {
-                var mainMatch: Triple<AccessibilityNodeInfo, Int, Int>? = null
+                // 收集目标包名的全部应用窗口，按面积降序选主窗口（避免选到弹窗/悬浮小窗），回收未选中的 root 防泄漏
+                val candidates = ArrayList<Quad>(8)
                 for (idx in 0 until allDisplays.size()) {
                     val displayId = allDisplays.keyAt(idx)
                     val winList = allDisplays.valueAt(idx) ?: continue
@@ -328,28 +337,38 @@ class WaimaiCompanionService : AccessibilityService() {
                         if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                         val winRoot = runCatching { win.root }.getOrNull() ?: continue
                         val rootPkg = winRoot.packageName?.toString()
-                        if (rootPkg == pkg) {
-                            val rect = Rect()
-                            win.getBoundsInScreen(rect)
-                            val w = if (rect.width() >= 400) rect.width() else defaultW
-                            val h = if (rect.height() >= 600) rect.height() else defaultH
-                            if (displayId > 0) {
-                                mainMatch?.first?.let { runCatching { it.recycle() } }
-                                return Triple(winRoot, w, h)
-                            } else if (mainMatch == null) {
-                                mainMatch = Triple(winRoot, w, h)
-                            } else {
-                                runCatching { winRoot.recycle() }
-                            }
-                        } else {
+                        if (rootPkg != pkg) {
                             runCatching { winRoot.recycle() }
+                            continue
                         }
+                        val rect = Rect()
+                        win.getBoundsInScreen(rect)
+                        val area = rect.width().coerceAtLeast(0) * rect.height().coerceAtLeast(0)
+                        val w = if (rect.width() >= 400) rect.width() else defaultW
+                        val h = if (rect.height() >= 600) rect.height() else defaultH
+                        candidates.add(Quad(displayId, area, Triple(winRoot, w, h)))
                     }
                 }
-                if (mainMatch != null) return mainMatch
+
+                val chosen: Quad? = when {
+                    targetVdId != null -> {
+                        // 虚拟屏采集期间：只认目标虚拟屏上的窗口，绝不回落主屏 Display 0（防止把用户主屏页面串进伴侣库）
+                        candidates.filter { it.displayId == targetVdId }.maxByOrNull { it.area }
+                    }
+                    else -> {
+                        candidates.filter { it.displayId > 0 }.maxByOrNull { it.area }
+                            ?: candidates.filter { it.displayId == 0 }.maxByOrNull { it.area }
+                    }
+                }
+
+                for (c in candidates) {
+                    if (c !== chosen) runCatching { c.triple.first.recycle() }
+                }
+                return chosen?.triple
             }
         }
 
+        if (targetVdId != null) return null
         val fallback = runCatching { rootInActiveWindow }.getOrNull() ?: return null
         val fallbackPkg = fallback.packageName?.toString().orEmpty()
         // 严禁误抓 WaimaiHub 自身或其他非目标 App 的窗口！
