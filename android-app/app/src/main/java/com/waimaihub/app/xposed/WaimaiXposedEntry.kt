@@ -237,7 +237,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                             val text = extractJsonFromBytes(bytes) ?: return
                             var urlHint = ""
                             runCatching {
-                                urlHint = (XposedHelpers.callMethod(param.thisObject, "originalUrl") as? String).orEmpty()
+                                urlHint = (param.thisObject.javaClass.getMethod("originalUrl").invoke(param.thisObject) as? String).orEmpty()
                             }
                             inspectAndForward(platform, text, urlHint)
                         }
