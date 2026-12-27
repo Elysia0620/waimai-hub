@@ -62,7 +62,9 @@ class WaimaiCompanionService : AccessibilityService() {
             val pkgs = PLATFORM_TO_PACKAGES[platform] ?: return false
             for (pkg in pkgs) {
                 runCatching { if (svc.submitSearchOnTargetVd(pkg, keyword)) return true }
+                    .onFailure { Log.w(TAG, "submitNativeSearchOnActiveVd err pkg=$pkg: ${it.message}") }
             }
+            Log.i(TAG, "submitNativeSearchOnActiveVd returned false for kw=$keyword (activeInstance=$activeInstance)")
             return false
         }
 
@@ -319,12 +321,20 @@ class WaimaiCompanionService : AccessibilityService() {
                 r.width().coerceAtLeast(0) * (if (r.top < screenHeight * 0.3) 2 else 1)
             } ?: return false
 
+            editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = android.os.Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, keyword)
             }
-            val setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (!setOk) return false
+            var setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            if (!setOk) {
+                // 自定义 EditText 拒绝 SET_TEXT 时回退剪贴板 + ACTION_PASTE
+                runCatching {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("kw", keyword))
+                }
+                setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
 
             // 优先点击搜索页右上/输入框右侧的「搜索」按钮，其次回退 ACTION_IME_ENTER
             val clickBtn = allNodes.firstOrNull { n ->
@@ -332,6 +342,7 @@ class WaimaiCompanionService : AccessibilityService() {
                 val r = Rect(); n.getBoundsInScreen(r)
                 t in setOf("搜索", "搜一下", "Search") && r.top in 0..(screenHeight * 0.22).toInt() && n.isEnabled
             }
+            var btnClicked = false
             if (clickBtn != null) {
                 var target: AccessibilityNodeInfo? = clickBtn
                 repeat(3) {
@@ -339,12 +350,13 @@ class WaimaiCompanionService : AccessibilityService() {
                     target = runCatching { target?.parent }.getOrNull()
                 }
                 val ok = (if (target?.isClickable == true) target else clickBtn).performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (ok) return true
+                if (ok) btnClicked = true
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                return editNode.performAction(0x1020034) // ACTION_IME_ENTER
-            }
-            return false
+            val imeOk = if (!btnClicked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                editNode.performAction(0x1020034) // ACTION_IME_ENTER
+            } else false
+            Log.i(TAG, "submitNativeSearch kw=$keyword edit=${editNode.className} setOk=$setOk btnClick=$btnClicked ime=$imeOk")
+            return setOk && (btnClicked || imeOk)
         } finally {
             for (n in allNodes) runCatching { n.recycle() }
             runCatching { root.recycle() }
