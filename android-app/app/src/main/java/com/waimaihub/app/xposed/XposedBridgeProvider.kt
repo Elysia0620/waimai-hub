@@ -195,6 +195,15 @@ class XposedBridgeProvider : ContentProvider() {
                     if (shops.isNotEmpty()) {
                         OfficialAppCompanionStore.recordSearchCandidates("meituan", activeKw, shops, "lsposed")
                         Log.i(TAG, "LSPosed ingested Meituan search: ${shops.size} shops (kw=$activeKw)")
+                    } else {
+                        // 临时诊断：原生 v11/search/globalpage 解析为 0 时落盘样本供结构适配，后续正式版移除
+                        runCatching {
+                            val f = java.io.File(context?.cacheDir, "mt_search_unparsed.json")
+                            if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 8000L) {
+                                f.writeText(rawJson, Charsets.UTF_8)
+                                Log.w(TAG, "Saved MT search sample ${rawJson.length}B")
+                            }
+                        }
                     }
                     shops.filter { it.previewDishes.isNotEmpty() }.take(5).forEach { s ->
                         OfficialAppCompanionStore.recordObservedPage(
