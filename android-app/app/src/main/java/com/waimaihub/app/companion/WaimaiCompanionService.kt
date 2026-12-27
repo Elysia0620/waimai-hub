@@ -355,27 +355,16 @@ class WaimaiCompanionService : AccessibilityService() {
         val pkg = event?.packageName?.toString() ?: return
         val platform = PACKAGE_TO_PLATFORM[pkg] ?: return
         val now = System.currentTimeMillis()
-        if (now - lastScanAt < 420L) return
+        if (now - lastScanAt < 800L) return
         lastScanAt = now
 
-        val (root, winWidth, winHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return
-        val screenWidth = winWidth.coerceAtLeast(720)
-        val screenHeight = winHeight.coerceAtLeast(1200)
-        val nodes = ArrayList<TextNode>(180)
-        try {
-            collectVisibleTexts(root, 0, nodes)
-        } catch (t: Throwable) {
-            Log.w(TAG, "collectVisibleTexts error: ${t.message}")
-        } finally {
-            runCatching { root.recycle() }
-        }
-        if (nodes.size < 4) return
-
+        // 严禁在无障碍主线程执行 getRoot/getChild/collectVisibleTexts（跨进程 Binder 阻塞调用）：
+        // 目标 App 主线程忙时会与服务端互等触发系统 a11y 超时断开，导致服务每几秒重连一次。
         worker.execute {
             runCatching {
-                parseAndRecord(pkg, platform, nodes, screenWidth, screenHeight)
+                scanPackageNow(pkg, platform)
             }.onFailure {
-                Log.w(TAG, "parseAndRecord error: ${it.message}")
+                Log.w(TAG, "bg scanPackageNow error: ${it.message}")
             }
         }
     }
