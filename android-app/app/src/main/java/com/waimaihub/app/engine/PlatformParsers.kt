@@ -254,7 +254,18 @@ object PlatformParsers {
         val shops = mutableListOf<PlatformShopCandidate>()
 
         for (mod in modules) {
-            val strData = mod.asObj?.get("string_data").asStr ?: continue
+            val mObj = mod.asObj ?: continue
+            val strData = mObj["string_data"].asStr
+            if (strData == null) {
+                // 原生外卖搜索 v11/search/globalpage：卡片结构为 data.{base, ship_fee, delivery, products, coupon_infos}，无 string_data
+                parseMeituanNativeSearchModule(mObj)?.let { nativeShop ->
+                    if (shops.none { it.shopId == nativeShop.shopId || it.shopName == nativeShop.shopName }) {
+                        shops.add(nativeShop)
+                    }
+                }
+                if (shops.size >= 8) break
+                continue
+            }
             val sd = runCatching { json.parseToJsonElement(strData).asObj }.getOrNull() ?: continue
             val name = sd["name"].asStr?.trim() ?: continue
             if (name.isBlank()) continue
@@ -987,6 +998,91 @@ object PlatformParsers {
      * 解析美团整店全量菜单（来自页面内 /openh5/v2/poi/food + menuproducts 聚合的桥接 JSON）。
      * 对同一 SPU 下的多个加料组合 SKU 按杯型前缀归组，取该杯型的最低基础价，避免「加珍珠版」被当成另一道菜。
      */
+    private fun parseMeituanNativeSearchModule(mObj: JsonObject): PlatformShopCandidate? {
+        val data = mObj["data"].asObj ?: return null
+        if (data["poi_type"].asStr != null && data["poi_type"].asStr != "wm") return null
+        val base = data["base"].asObj ?: return null
+        val poiIdStr = base["id_str"].asStr ?: base["poi_id_str"].asStr ?: return null
+        val name = base["name"].asStr?.trim().orEmpty()
+        if (name.isBlank() || poiIdStr.isBlank()) return null
+
+        val ship = data["ship_fee"].asObj
+        val shipFee = ship?.get("finalFee").asDbl
+            ?: if (ship?.get("feeTip").asStr.orEmpty().contains("免")) 0.0 else extractFirstNumber(ship?.get("feeTip").asStr, 0.0)
+        val origShip = extractFirstNumber(ship?.get("oriFeeTip").asStr, shipFee)
+        val mpEl = ship?.get("minPrice")
+        val minOrder = mpEl.asDbl ?: mpEl.asObj?.get("min_price").asDbl
+            ?: extractFirstNumber(mpEl.asObj?.get("min_price").asStr ?: mpEl.asStr, 0.0)
+
+        val promoTexts = mutableListOf<String>()
+        data["coupon_infos"].asArr?.forEach { cEl ->
+            val ct = cEl.asObj?.get("coupon_text").asStr?.trim().orEmpty()
+            if (ct.isNotBlank()) {
+                promoTexts.add(ct)
+                if (Regex("""\d+(?:\.\d+)?减\d+(?:\.\d+)?""").matches(ct)) promoTexts.add("满$ct")
+            }
+        }
+        val joinedPromos = promoTexts.joinToString(" ")
+        val fullReds = parseFullReductionsFromText(joinedPromos)
+        val coupons = parseCouponsFromText(joinedPromos)
+
+        val dishes = mutableListOf<PlatformDish>()
+        data["products"].asArr?.forEach { prodEl ->
+            val spuVo = prodEl.asObj?.get("wmSpuVo").asObj ?: return@forEach
+            val sb = spuVo["spuBaseVo"].asObj ?: return@forEach
+            val pName = sb["name"].asStr?.trim().orEmpty()
+            if (pName.isBlank()) return@forEach
+            val rawPrice = sb["price"].asDbl ?: 0.0
+            val actPrice = sb["act_info"].asObj?.get("activity_price").asDbl
+                ?: extractFirstNumber(sb["act_info"].asObj?.get("activity_price").asStr, 0.0)
+            val price = if (actPrice > 0.0 && (rawPrice <= 0.0 || actPrice < rawPrice)) actPrice else rawPrice
+            if (price <= 0.0) return@forEach
+            val spuId = sb["id"].asStr ?: ""
+            val skuId = sb["act_info"].asObj?.get("skuId").asStr ?: spuId
+            val orig = sb["ori_price"].asDbl?.takeIf { it > 0 } ?: extractFirstNumber(sb["lined_Price"].asStr, price)
+            dishes.add(
+                PlatformDish(
+                    platform = "meituan",
+                    skuId = skuId.ifBlank { UUID.randomUUID().toString() },
+                    spuId = spuId,
+                    name = pName,
+                    category = "店铺热销",
+                    price = price,
+                    originalPrice = max(orig, price),
+                    packageFee = 1.0,
+                    inStock = (sb["status"].asInt ?: 0) == 0,
+                    specLabel = extractSpecLabel(pName, ""),
+                    imageUrl = normalizeImageUrl(sb["pic"].asStr ?: sb["picture"].asStr)
+                )
+            )
+        }
+
+        val scheme = base["scheme"].asStr
+            ?: "imeituan://www.meituan.com/takeout/foods?poi_id_str=${URLEncoder.encode(poiIdStr, "UTF-8")}"
+        val salesObj = base["sales"].asObj
+        val monthSales = ((salesObj?.get("sale_text").asStr ?: "") + (salesObj?.get("sale_count").asStr ?: "")).trim()
+        return PlatformShopCandidate(
+            platform = "meituan",
+            shopId = poiIdStr,
+            shopName = name,
+            venderId = base["id"].asStr?.takeIf { it != "-100" },
+            distanceMeters = parseDistanceMeters(base["distance"].asStr),
+            deliveryTimeText = data["delivery"].asObj?.get("time_tip").asStr ?: "",
+            rating = base["score"].asStr ?: "",
+            monthSales = monthSales,
+            minOrderPrice = minOrder,
+            baseDeliveryFee = shipFee,
+            originalDeliveryFee = max(origShip, shipFee),
+            promoTags = promoTexts.distinct().take(6),
+            fullReductions = fullReds,
+            coupons = coupons,
+            previewDishes = dishes.take(8),
+            shopUrl = "https://h5.waimai.meituan.com/waimai/mindex/menu?mtShopId=-100&poi_id_str=$poiIdStr",
+            deepLink = scheme,
+            logoUrl = normalizeImageUrl(base["url"].asStr)
+        )
+    }
+
     fun parseMeituanFullMenu(rawBridgeJson: String): FullMenuParseResult {
         val root = runCatching { json.parseToJsonElement(rawBridgeJson.trim()).asObj }.getOrNull()
             ?: return FullMenuParseResult(emptyList(), 0, listOf("美团菜单桥接返回非 JSON 数据"))

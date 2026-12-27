@@ -189,21 +189,21 @@ class XposedBridgeProvider : ContentProvider() {
                             isFullMenuSample = true
                         )
                         Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes (shop=$name)")
+                    } else {
+                        // 临时诊断：原生菜单响应解析为 0 时落盘样本供结构核对（下一轮正式版移除）
+                        runCatching {
+                            val f = java.io.File(context?.cacheDir, "mt_menu_unparsed.json")
+                            if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 8000L) {
+                                f.writeText(rawJson, Charsets.UTF_8)
+                                Log.w(TAG, "Saved MT menu sample ${rawJson.length}B")
+                            }
+                        }
                     }
                 } else if (kind == "search") {
                     val shops = PlatformParsers.parseMeituanSearch(rawJson)
                     if (shops.isNotEmpty()) {
                         OfficialAppCompanionStore.recordSearchCandidates("meituan", activeKw, shops, "lsposed")
                         Log.i(TAG, "LSPosed ingested Meituan search: ${shops.size} shops (kw=$activeKw)")
-                    } else {
-                        // 临时诊断：原生 v11/search/globalpage 解析为 0 时落盘样本供结构适配，后续正式版移除
-                        runCatching {
-                            val f = java.io.File(context?.cacheDir, "mt_search_unparsed.json")
-                            if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 8000L) {
-                                f.writeText(rawJson, Charsets.UTF_8)
-                                Log.w(TAG, "Saved MT search sample ${rawJson.length}B")
-                            }
-                        }
                     }
                     shops.filter { it.previewDishes.isNotEmpty() }.take(5).forEach { s ->
                         OfficialAppCompanionStore.recordObservedPage(
