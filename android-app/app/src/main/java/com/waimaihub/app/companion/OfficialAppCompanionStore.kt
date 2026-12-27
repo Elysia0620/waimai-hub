@@ -238,8 +238,9 @@ object OfficialAppCompanionStore {
         observedDishes.forEach { d ->
             val dk = dishKey(d)
             val old = mergedDishMap[dk]
-            // 若新抓到的价格更完整或带规格标签，覆盖旧项
-            if (old == null || (d.price > 0.0 && (old.price <= 0.0 || d.specLabel.length > old.specLabel.length))) {
+            val newIsNetwork = !d.skuId.startsWith("cmp_")
+            // 网络直读的真实 SKU（非 cmp_ 前缀屏幕估算 ID）优先级最高，覆盖同名同规格的屏幕猜测项；否则按原有规则择优
+            if (old == null || (d.price > 0.0 && (old.price <= 0.0 || d.specLabel.length > old.specLabel.length || (newIsNetwork && old.skuId.startsWith("cmp_"))))) {
                 mergedDishMap[dk] = d
             }
         }

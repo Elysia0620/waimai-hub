@@ -189,15 +189,6 @@ class XposedBridgeProvider : ContentProvider() {
                             isFullMenuSample = true
                         )
                         Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes (shop=$name)")
-                    } else {
-                        // 临时诊断：原生菜单响应解析为 0 时落盘样本供结构核对（下一轮正式版移除）
-                        runCatching {
-                            val f = java.io.File(context?.cacheDir, "mt_menu_unparsed.json")
-                            if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 8000L) {
-                                f.writeText(rawJson, Charsets.UTF_8)
-                                Log.w(TAG, "Saved MT menu sample ${rawJson.length}B")
-                            }
-                        }
                     }
                 } else if (kind == "search") {
                     val shops = PlatformParsers.parseMeituanSearch(rawJson)
@@ -357,11 +348,15 @@ class XposedBridgeProvider : ContentProvider() {
                 if (foodTags != null) {
                     for (tEl in foodTags) {
                         val tObj = tEl as? JsonObject ?: continue
-                        val spus = tObj["spus"] as? JsonArray ?: continue
+                        // 原生 v8/v9 poi/food 商品列表在 dynamic_spus（部分版本为 spus），tag 字段是分类数字 ID 字符串而非名称
+                        val spus = (tObj["spus"] as? JsonArray) ?: (tObj["dynamic_spus"] as? JsonArray) ?: continue
                         if (spus.isEmpty()) continue
+                        val rawTagName = (tObj["name"]?.jsonPrimitive?.contentOrNull
+                            ?: tObj["tag_name"]?.jsonPrimitive?.contentOrNull).orEmpty().trim()
+                        val tagName = if (rawTagName.isNotBlank() && !rawTagName.all { it.isDigit() }) rawTagName else "门店商品"
                         add(
                             buildJsonObject {
-                                put("tagName", tObj["name"]?.jsonPrimitive?.contentOrNull ?: "门店商品")
+                                put("tagName", tagName)
                                 put("spus", spus)
                             }
                         )
