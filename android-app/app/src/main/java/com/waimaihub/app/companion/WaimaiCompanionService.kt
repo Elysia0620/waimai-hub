@@ -304,6 +304,7 @@ class WaimaiCompanionService : AccessibilityService() {
     private fun submitSearchOnTargetVd(pkg: String, keyword: String): Boolean {
         val (root, _, screenHeight) = resolveTargetRootAcrossDisplays(pkg) ?: return false
         val allNodes = ArrayList<AccessibilityNodeInfo>(160)
+        val extraNodes = ArrayList<AccessibilityNodeInfo>(8)
         fun walk(n: AccessibilityNodeInfo?) {
             if (n == null || allNodes.size >= 160) return
             allNodes.add(n)
@@ -328,12 +329,25 @@ class WaimaiCompanionService : AccessibilityService() {
             }
             var setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             if (!setOk) {
-                // 自定义 EditText 拒绝 SET_TEXT 时回退剪贴板 + ACTION_PASTE
-                runCatching {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                // 自定义 EditText 拒绝 SET_TEXT 时回退剪贴板 + ACTION_PASTE：
+                // 必须先回读校验剪贴板确实写入了 keyword 才允许执行 ACTION_PASTE，防止 Android 10+ 后台写剪贴板失败导致误贴用户原剪贴板隐私内容
+                val cm = runCatching {
+                    getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                }.getOrNull()
+                val prevClip = runCatching { cm?.primaryClip }.getOrNull()
+                val clipVerified = runCatching {
+                    if (cm == null) return@runCatching false
                     cm.setPrimaryClip(android.content.ClipData.newPlainText("kw", keyword))
+                    val after = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                    after == keyword
+                }.getOrDefault(false)
+                if (clipVerified) {
+                    setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    runCatching {
+                        if (prevClip != null) cm?.setPrimaryClip(prevClip)
+                        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) cm?.clearPrimaryClip()
+                    }
                 }
-                setOk = editNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             }
 
             // 优先点击搜索页右上/输入框右侧的「搜索」按钮，其次回退 ACTION_IME_ENTER
@@ -347,7 +361,9 @@ class WaimaiCompanionService : AccessibilityService() {
                 var target: AccessibilityNodeInfo? = clickBtn
                 repeat(3) {
                     if (target?.isClickable == true) return@repeat
-                    target = runCatching { target?.parent }.getOrNull()
+                    val p = runCatching { target?.parent }.getOrNull()
+                    if (p != null) extraNodes.add(p)
+                    target = p
                 }
                 val ok = (if (target?.isClickable == true) target else clickBtn).performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 if (ok) btnClicked = true
@@ -358,8 +374,12 @@ class WaimaiCompanionService : AccessibilityService() {
             Log.i(TAG, "submitNativeSearch kw=$keyword edit=${editNode.className} setOk=$setOk btnClick=$btnClicked ime=$imeOk")
             return setOk && (btnClicked || imeOk)
         } finally {
-            for (n in allNodes) runCatching { n.recycle() }
-            runCatching { root.recycle() }
+            for (n in extraNodes) runCatching { n.recycle() }
+            if (allNodes.isEmpty()) {
+                runCatching { root.recycle() }
+            } else {
+                for (n in allNodes) runCatching { n.recycle() }
+            }
         }
     }
 

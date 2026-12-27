@@ -246,14 +246,40 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
             runCatching {
                 val nvResp = XposedHelpers.findClassIfExists("com.dianping.nvnetwork.Response", cl)
                 if (nvResp != null) {
+                    val originalUrlMethod = runCatching { nvResp.getMethod("originalUrl") }.getOrNull()
+                    val recentNvObjIds = ConcurrentHashMap<Int, Long>()
                     val nvHook = object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val bytes = param.result as? ByteArray ?: return
-                            val text = extractJsonFromBytes(bytes) ?: return
+                            if (bytes.size < 200 || bytes.size > 4_000_000) return
+                            val thisObj = param.thisObject
                             var urlHint = ""
-                            runCatching {
-                                urlHint = (param.thisObject.javaClass.getMethod("originalUrl").invoke(param.thisObject) as? String).orEmpty()
+                            if (originalUrlMethod != null && thisObj != null) {
+                                runCatching {
+                                    urlHint = (originalUrlMethod.invoke(thisObj) as? String).orEmpty()
+                                }
                             }
+                            // 先按 URL 预筛再解压 GZIP：避免美团前台正常浏览时把首页/团购/埋点等无关 GZIP 响应全量同步解压造成卡顿
+                            if (urlHint.isNotBlank()) {
+                                val u = urlHint.lowercase()
+                                val relevant = u.contains("poi/food") ||
+                                    u.contains("menuproducts") ||
+                                    u.contains("search/globalpage") ||
+                                    u.contains("waimai") ||
+                                    u.contains("takeout")
+                                if (!relevant) return
+                            }
+                            // 同一 Response 对象被 result()/rawData() 连续调用时，3 秒内只解压一次
+                            if (thisObj != null) {
+                                val objId = System.identityHashCode(thisObj)
+                                val now = System.currentTimeMillis()
+                                val prevTs = recentNvObjIds.put(objId, now)
+                                if (prevTs != null && now - prevTs < 3000L) return
+                                if (recentNvObjIds.size > 128) {
+                                    recentNvObjIds.entries.removeIf { now - it.value > 10_000L }
+                                }
+                            }
+                            val text = extractJsonFromBytes(bytes) ?: return
                             inspectAndForward(platform, text, urlHint)
                         }
                     }

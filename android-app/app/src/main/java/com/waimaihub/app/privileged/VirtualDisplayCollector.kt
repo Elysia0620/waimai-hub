@@ -173,15 +173,24 @@ object VirtualDisplayCollector {
                 val deadline = System.currentTimeMillis() + maxWaitMs
                 var a11yTried = false
                 var mtNativeSubmitAttempts = 0
+                var mtSubmitSucceeded = false
 
                 while (System.currentTimeMillis() < deadline) {
                     // 美团原生 /takeout/poi/search 落在 SearchGuideActivity，需在副屏原生 EditText 写入关键词并触发搜索（全程 0 H5、不弹输入法）
                     if (platform == "meituan") {
                         val elapsedBefore = System.currentTimeMillis() - sinceMs
-                        if ((mtNativeSubmitAttempts == 0 && elapsedBefore >= 1900L) ||
-                            (mtNativeSubmitAttempts == 1 && elapsedBefore >= 4200L && resultList.isEmpty())) {
+                        val shouldSubmit = when {
+                            mtNativeSubmitAttempts == 0 && elapsedBefore >= 1900L -> true
+                            !mtSubmitSucceeded && mtNativeSubmitAttempts == 1 && elapsedBefore >= 3600L -> true
+                            mtNativeSubmitAttempts < 2 && elapsedBefore >= 6200L && resultList.isEmpty() -> true
+                            else -> false
+                        }
+                        if (shouldSubmit) {
                             mtNativeSubmitAttempts++
-                            runCatching { WaimaiCompanionService.submitNativeSearchOnActiveVd(platform, keyword) }
+                            val ok = runCatching {
+                                WaimaiCompanionService.submitNativeSearchOnActiveVd(platform, keyword)
+                            }.getOrDefault(false)
+                            if (ok) mtSubmitSucceeded = true
                         }
                     }
                     val lspBatch = OfficialAppCompanionStore.getSearchCandidatesSince(platform, sinceMs)
@@ -262,7 +271,8 @@ object VirtualDisplayCollector {
                 }
             }
 
-            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 24)
+            val maxLife = if (platform == "meituan") 30 else 24
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = maxLife)
             if (session == null || session.displayId <= 0) {
                 return@withContext VirtualDisplayCollectResult(
                     success = false,
@@ -314,9 +324,14 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 等待门店页首屏渲染与 LSPosed 直读流稳定（美团/饿了么约 2~3.5s，京东等自动分类步进收齐多批 prodlist_batch）
+                // 等待门店页首屏渲染与 LSPosed 直读流稳定（美团原生为分页下发，首屏落稳后进入滑动补拉；京东等自动分类步进收齐多批 prodlist_batch）
                 var fastLspCaptured = false
-                val targetWaitMs = if (lsposedActive && platform == "jd") 10500L else if (lsposedActive) 4500L else 2800L
+                val targetWaitMs = when {
+                    lsposedActive && platform == "jd" -> 10500L
+                    lsposedActive && platform == "meituan" -> 3600L
+                    lsposedActive -> 4500L
+                    else -> 2800L
+                }
                 val waitDeadline = System.currentTimeMillis() + targetWaitMs
                 var lastDishCnt = beforeCount
                 var lastChangeAt = System.currentTimeMillis()
@@ -334,23 +349,37 @@ object VirtualDisplayCollector {
                     }
                     if (lsposedActive) {
                         val quietMs = System.currentTimeMillis() - lastChangeAt
-                        val enoughForFastExit = when (platform) {
-                            "jd" -> curCnt >= 55 || (curCnt >= 24 && quietMs >= 1800L)
-                            else -> curCnt >= beforeCount + 12 && quietMs >= 1100L
-                        }
-                        if (enoughForFastExit) {
-                            fastLspCaptured = true
-                            break
+                        if (platform == "meituan") {
+                            // 美团原生 v9/poi/food 按页懒加载：若一次性已收齐 >=65 道则免滑；否则首屏落稳后立刻跳出等待去滑页收后续批次
+                            if (curCnt >= 65 && quietMs >= 1000L) {
+                                fastLspCaptured = true
+                                break
+                            }
+                            if (curCnt >= beforeCount + 6 && quietMs >= 900L) {
+                                break
+                            }
+                        } else {
+                            val enoughForFastExit = when (platform) {
+                                "jd" -> curCnt >= 55 || (curCnt >= 24 && quietMs >= 1800L)
+                                else -> curCnt >= beforeCount + 12 && quietMs >= 1100L
+                            }
+                            if (enoughForFastExit) {
+                                fastLspCaptured = true
+                                break
+                            }
                         }
                     }
                 }
-                if (lsposedActive && !fastLspCaptured) {
+                if (lsposedActive && !fastLspCaptured && platform != "meituan") {
                     val curCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
                     if (curCnt >= beforeCount + 8) fastLspCaptured = true
                 }
 
                 if (!fastLspCaptured) {
-                    repeat(swipePages.coerceIn(1, 6)) {
+                    var noGainStreak = 0
+                    val pages = swipePages.coerceIn(1, 6)
+                    for (pageIdx in 0 until pages) {
+                        val preSwipeCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
                         PrivilegedShell.runWithBackend(
                             backend,
                             "input -d $displayId swipe 540 1760 540 760 320",
@@ -358,6 +387,13 @@ object VirtualDisplayCollector {
                         )
                         delay(1100L)
                         WaimaiCompanionService.triggerActiveScan(platform)
+                        val postSwipeCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
+                        if (postSwipeCnt > preSwipeCnt) {
+                            noGainStreak = 0
+                        } else {
+                            noGainStreak++
+                            if (noGainStreak >= 2 && postSwipeCnt >= 12) break
+                        }
                     }
                 }
 

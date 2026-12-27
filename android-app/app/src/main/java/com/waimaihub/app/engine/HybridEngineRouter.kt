@@ -220,11 +220,18 @@ class LocalWebViewEngine(
             )
             shopCache[cKey] = updatedShop
             val label = if (isLsp) "LSPosed+无头虚拟屏" else "${caps.effectiveTier.shortBadge}无头虚拟屏"
-            val note = "${platformCn(platform)}已通过 $label 采集（${snap.dishes.size} 项，0 H5风控）"
+            val isCacheableFull = snap.fullMenu || (platform != "jd" && snap.dishes.size >= 15)
+            val note = if (isCacheableFull) {
+                "${platformCn(platform)}已通过 $label 采集（${snap.dishes.size} 项，0 H5风控）"
+            } else {
+                "${platformCn(platform)}暂用搜索预览/部分菜品展示（${snap.dishes.size} 项，未锁缓存，点刷新可重采全量）"
+            }
             pNotes.add(note)
-            menuPlatformCache[cKey] = CachedPlatformMenu(snap.dishes, listOf(note), System.currentTimeMillis())
-            withContext(Dispatchers.IO) {
-                diskCache.putPlatformMenu(cKey, snap.dishes, listOf(note), updatedShop)
+            if (isCacheableFull) {
+                menuPlatformCache[cKey] = CachedPlatformMenu(snap.dishes, listOf(note), System.currentTimeMillis())
+                withContext(Dispatchers.IO) {
+                    diskCache.putPlatformMenu(cKey, snap.dishes, listOf(note), updatedShop)
+                }
             }
             return true to snap.dishes
         }
