@@ -434,7 +434,7 @@ class LocalWebViewEngine(
                             usedVd && !pool.hasLoginCookie("meituan") ->
                                 emptyList<PlatformShopCandidate>() to "美团虚拟屏暂未截获门店，请确认美团 App 已登录且定位开启（或关闭虚拟屏走 WebView）"
                             usedVd ->
-                                emptyList<PlatformShopCandidate>() to "美团官方App虚拟屏本轮未截获门店，未自动请求 H5 防验证码（可稍后重试）"
+                                emptyList<PlatformShopCandidate>() to "美团官方App虚拟屏本轮未截获门店，未自动回落网页请求（可稍后重试）"
                             else -> searchMeituan(kw)
                         }
                     }

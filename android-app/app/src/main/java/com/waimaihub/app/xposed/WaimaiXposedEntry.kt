@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.GZIPOutputStream
+import java.util.zip.GZIPInputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -204,6 +205,47 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                     }
                 )
             }
+        }
+
+        // 7b. 美团自研 Retrofit 与 NVNetwork/Shark 原生网络层直读：
+        //     美团 native 外卖菜单走 v8/v9/v10 poi/food、原生搜店走 v11/search/globalpage，
+        //     响应类是 com.sankuai.meituan.retrofit2.ResponseBody 与 com.dianping.nvnetwork.Response，
+        //     不经过标准 okhttp3.ResponseBody 或 org.json.JSONObject，因此此前 LSPosed 一条 native 菜单都没抓到。
+        if (platform == "meituan") {
+            runCatching {
+                val mtBody = XposedHelpers.findClassIfExists("com.sankuai.meituan.retrofit2.ResponseBody", cl)
+                if (mtBody != null) {
+                    XposedBridge.hookAllMethods(
+                        mtBody,
+                        "string",
+                        object : XC_MethodHook() {
+                            override fun afterHookedMethod(param: MethodHookParam) {
+                                val raw = param.result as? String ?: return
+                                if (raw.length >= 200) inspectAndForward(platform, raw)
+                            }
+                        }
+                    )
+                }
+            }.onFailure { XposedBridge.log("$TAG hook mt retrofit body err: ${it.message}") }
+
+            runCatching {
+                val nvResp = XposedHelpers.findClassIfExists("com.dianping.nvnetwork.Response", cl)
+                if (nvResp != null) {
+                    val nvHook = object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            val bytes = param.result as? ByteArray ?: return
+                            val text = extractJsonFromBytes(bytes) ?: return
+                            var urlHint = ""
+                            runCatching {
+                                urlHint = (XposedHelpers.callMethod(param.thisObject, "originalUrl") as? String).orEmpty()
+                            }
+                            inspectAndForward(platform, text, urlHint)
+                        }
+                    }
+                    XposedBridge.hookAllMethods(nvResp, "result", nvHook)
+                    XposedBridge.hookAllMethods(nvResp, "rawData", nvHook)
+                }
+            }.onFailure { XposedBridge.log("$TAG hook nvnetwork Response err: ${it.message}") }
         }
 
         // 8. 官方 App 全内核内嵌 WebView 统一嗅探：
@@ -961,9 +1003,12 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         val kind = classifyPayload(platform, raw, urlHint) ?: return
         val now = System.currentTimeMillis()
         val sig = (len.toLong() shl 32) xor (raw.take(120) + raw.takeLast(120)).hashCode().toLong()
-        if (sig == lastSentHash.get() && now - lastSentTime.get() < 900L) return
-        lastSentHash.set(sig)
-        lastSentTime.set(now)
+        // 多网络层同时钩住时（NVNetwork result/rawData + Retrofit string 会对同一响应各回调一次），2 秒内同签名只推一次
+        val prev = recentSentSigs.put(sig, now)
+        if (prev != null && now - prev < 2000L) return
+        if (recentSentSigs.size > 160) {
+            recentSentSigs.entries.removeIf { now - it.value > 10_000L }
+        }
 
         val ctx = appRef.get() ?: return
         dispatcher.execute {
@@ -1004,12 +1049,48 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
     }
 
+    private val recentSentSigs = ConcurrentHashMap<Long, Long>()
+
+    private fun extractJsonFromBytes(bytes: ByteArray): String? {
+        if (bytes.size < 200 || bytes.size > 4_000_000) return null
+        var firstIdx = -1
+        for (i in 0 until minOf(bytes.size, 64)) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b != 32 && b != 9 && b != 10 && b != 13) { firstIdx = i; break }
+        }
+        if (firstIdx < 0) return null
+        val firstByte = bytes[firstIdx].toInt() and 0xFF
+        return when {
+            firstByte == 0x7B || firstByte == 0x5B -> String(bytes, Charsets.UTF_8)
+            firstByte == 0x1F && firstIdx + 1 < bytes.size && bytes[firstIdx + 1].toInt() and 0xFF == 0x8B -> runCatching {
+                java.io.ByteArrayInputStream(bytes, firstIdx, bytes.size - firstIdx).use { bis ->
+                    GZIPInputStream(bis).use { gz ->
+                        val out = ByteArrayOutputStream(minOf(bytes.size * 4, 262144))
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = gz.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > 4_000_000) return@runCatching null
+                            out.write(buf, 0, n)
+                        }
+                        val s = out.toString(Charsets.UTF_8.name())
+                        val c = s.firstOrNull { !it.isWhitespace() }
+                        if (c == '{' || c == '[') s else null
+                    }
+                }
+            }.getOrNull()
+            else -> null
+        }
+    }
+
     private fun classifyPayload(platform: String, raw: String, urlHint: String = ""): String? {
         val u = urlHint.lowercase()
         return when (platform) {
             "meituan" -> when {
-                u.contains("openh5/v2/poi/food") || u.contains("openh5/poi/menuproducts") -> "menu"
-                u.contains("openh5/search/globalpage") -> "search"
+                u.contains("poi/food") || u.contains("openh5/poi/menuproducts") -> "menu"
+                u.contains("search/globalpage") -> "search"
                 raw.contains("\"food_spu_tags\"") || raw.contains("\"product_spu_list\"") ||
                     (raw.contains("\"spus\"") && raw.contains("\"skus\"")) -> "menu"
                 (raw.contains("\"module_list\"") || raw.contains("\"search_poi_list\"")) &&

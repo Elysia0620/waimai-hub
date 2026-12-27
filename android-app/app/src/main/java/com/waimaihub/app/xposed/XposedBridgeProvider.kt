@@ -340,9 +340,9 @@ class XposedBridgeProvider : ContentProvider() {
         return runCatching {
             val root = json.parseToJsonElement(raw).jsonObject
             val data = (root["data"] as? JsonObject) ?: root
-            val foodTags = data["food_spu_tags"] as? JsonArray
-            val prodList = data["product_spu_list"] as? JsonArray
-            val poiInfo = data["poi_info"] as? JsonObject
+            val foodTags = (data["food_spu_tags"] as? JsonArray) ?: findJsonArrayByKey(root, "food_spu_tags", 0)
+            val prodList = (data["product_spu_list"] as? JsonArray) ?: findJsonArrayByKey(root, "product_spu_list", 0)
+            val poiInfo = (data["poi_info"] as? JsonObject) ?: findJsonObjectByKey(root, "poi_info", 0)
 
             val tagResults = buildJsonArray {
                 if (foodTags != null) {
@@ -376,6 +376,28 @@ class XposedBridgeProvider : ContentProvider() {
             }
             wrapped.toString()
         }.getOrDefault(raw)
+    }
+
+    private fun findJsonArrayByKey(el: JsonElement, key: String, depth: Int): JsonArray? {
+        if (depth > 5) return null
+        return when (el) {
+            is JsonObject -> {
+                (el[key] as? JsonArray) ?: el.values.firstNotNullOfOrNull { findJsonArrayByKey(it, key, depth + 1) }
+            }
+            is JsonArray -> el.firstNotNullOfOrNull { findJsonArrayByKey(it, key, depth + 1) }
+            else -> null
+        }
+    }
+
+    private fun findJsonObjectByKey(el: JsonElement, key: String, depth: Int): JsonObject? {
+        if (depth > 5) return null
+        return when (el) {
+            is JsonObject -> {
+                (el[key] as? JsonObject) ?: el.values.firstNotNullOfOrNull { findJsonObjectByKey(it, key, depth + 1) }
+            }
+            is JsonArray -> el.firstNotNullOfOrNull { findJsonObjectByKey(it, key, depth + 1) }
+            else -> null
+        }
     }
 
     /**
