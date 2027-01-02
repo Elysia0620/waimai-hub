@@ -736,10 +736,16 @@ private fun WaimaiHubAppRoot(
         }
     }
 
-    fun buildCartText(shopName: String, items: List<Pair<UnifiedMenuItem, Int>>): String = buildString {
+    fun buildCartText(shopName: String, items: List<Pair<UnifiedMenuItem, Int>>, preferredPlatform: String? = null): String = buildString {
         append("【$shopName】外卖清单\n")
         items.forEach { (item, qty) ->
-            append("- ${item.displayName} ×$qty\n")
+            val platName = preferredPlatform?.let { item.platformDishes[it]?.name?.trim() }
+            val lineTitle = if (!platName.isNullOrBlank() && platName != item.displayName) {
+                "${item.displayName}（平台原名：$platName）"
+            } else {
+                item.displayName
+            }
+            append("- $lineTitle ×$qty\n")
         }
     }
 
@@ -1050,7 +1056,10 @@ private fun WaimaiHubAppRoot(
                 shopName = curShopForQuote.displayName,
                 onDismiss = { quoteResp = null },
                 onCopyOnly = {
-                    copyToClipboard(buildCartText(curShopForQuote.displayName, pairs), "已复制点单清单")
+                    copyToClipboard(
+                        buildCartText(curShopForQuote.displayName, pairs, activeQuote.cheapestPlatform),
+                        "已复制点单清单"
+                    )
                 },
                 onCopyAndGo = { res: PlatformQuoteResult ->
                     val selectedForLaunch = pairs.map { (u, q) ->

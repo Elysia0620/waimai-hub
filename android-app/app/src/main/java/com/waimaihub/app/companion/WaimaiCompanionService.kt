@@ -14,6 +14,8 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.waimaihub.app.engine.PlatformParsers
 import com.waimaihub.app.model.PlatformDish
 import com.waimaihub.app.model.PlatformShopCandidate
+import com.waimaihub.app.privileged.PrivilegedShell
+import com.waimaihub.app.privileged.ShellBackend
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -132,25 +134,9 @@ class WaimaiCompanionService : AccessibilityService() {
         fun tryEnableViaRoot(context: Context): Boolean {
             if (isServiceEnabled(context)) return true
             val comp = componentName(context)
-            return runCatching {
-                val cmd = """
-                    cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
-                    if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
-                      next="$comp"
-                    else
-                      case ":${'$'}cur:" in
-                        *":$comp:"*) next="${'$'}cur" ;;
-                        *) next="${'$'}cur:$comp" ;;
-                      esac
-                    fi
-                    settings put secure enabled_accessibility_services "${'$'}next"
-                    settings put secure accessibility_enabled 1
-                """.trimIndent()
-                val proc = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-                proc.waitFor()
-                Thread.sleep(280L)
-                isServiceEnabled(context)
-            }.getOrDefault(false)
+            PrivilegedShell.enableAccessibilityComponent(ShellBackend.ROOT, comp, timeoutMs = 5000L)
+            runCatching { Thread.sleep(260L) }
+            return isServiceEnabled(context)
         }
     }
 
@@ -442,8 +428,8 @@ class WaimaiCompanionService : AccessibilityService() {
                         candidates.filter { it.displayId == targetVdId }.maxByOrNull { it.area }
                     }
                     else -> {
-                        candidates.filter { it.displayId > 0 }.maxByOrNull { it.area }
-                            ?: candidates.filter { it.displayId == 0 }.maxByOrNull { it.area }
+                        // 无后台虚拟屏任务时只读取主屏 Display 0（用户主动在前台逛官方 App 伴侣模式），防止误抓其他正在销毁的副屏残影
+                        candidates.filter { it.displayId == 0 }.maxByOrNull { it.area }
                     }
                 }
 

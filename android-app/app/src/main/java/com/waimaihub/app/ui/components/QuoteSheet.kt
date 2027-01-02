@@ -80,8 +80,8 @@ fun QuoteResultOverlay(
     onCopyAndGo: (PlatformQuoteResult) -> Unit,
     onCopyOnly: () -> Unit
 ) {
-    // 支持用户一键微调各平台手头私域膨胀红包 / 会员神券额外立减额，毫秒级实时重算全网最省推荐平台
-    var extraUserCoupons by remember(quote.requestId) {
+    // 按当前门店名记忆用户微调的手头私域膨胀红包 / 会员神券，方便回菜单加减菜品后再次比价免重复点选
+    var extraUserCoupons by remember(shopName) {
         mutableStateOf(mapOf("meituan" to 0.0, "eleme" to 0.0, "jd" to 0.0))
     }
     val adjustedResults = remember(quote.results, extraUserCoupons) {

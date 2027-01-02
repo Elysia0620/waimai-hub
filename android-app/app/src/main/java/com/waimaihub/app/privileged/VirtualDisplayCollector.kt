@@ -166,15 +166,9 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 防跳板抢主屏
+                // 防跳板抢主屏：仅当主屏 Display #0 确实被外卖官方 App 意外顶占时才拉回 WaimaiHub；若用户主动切去桌面/微信则绝不打扰
                 delay(420L)
-                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
-                        timeoutMs = 2500L
-                    )
-                }
+                recoverMainDisplayIfHijacked(appCtx, backend)
 
                 var resultList: List<PlatformShopCandidate> = emptyList()
                 var source = "none"
@@ -250,13 +244,7 @@ object VirtualDisplayCollector {
                 OfficialAppCompanionStore.clearActiveSearch(platform)
                 session.close()
                 delay(180L)
-                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
-                        timeoutMs = 2500L
-                    )
-                }
+                recoverMainDisplayIfHijacked(appCtx, backend)
             }
             }
         }
@@ -330,15 +318,9 @@ object VirtualDisplayCollector {
                     )
                 }
 
-                // 立即检查主屏 displayId=0 是否被目标 App 跳板抢占，若被抢占第一时间无感切回 WaimaiHub 并中止翻页
+                // 立即检查主屏 displayId=0 是否被目标外卖 App 跳板意外顶占
                 delay(450L)
-                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
-                        timeoutMs = 2500L
-                    )
-                }
+                recoverMainDisplayIfHijacked(appCtx, backend)
 
                 // 等待门店页首屏渲染与 LSPosed 直读流稳定（美团原生为分页下发，首屏落稳后进入滑动补拉；京东等自动分类步进收齐多批 prodlist_batch）
                 var fastLspCaptured = false
@@ -432,14 +414,7 @@ object VirtualDisplayCollector {
             } finally {
                 OfficialAppCompanionStore.clearActiveRelay(platform, relayToken)
                 session.close()
-                // 清理完毕后若目标 App 仍在后台副屏遗留进程，不动主屏焦点
-                if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
-                    PrivilegedShell.runWithBackend(
-                        backend,
-                        "am start --display 0 -f 0x20000000 -n ${appCtx.packageName}/.MainActivity >/dev/null 2>&1 || true",
-                        timeoutMs = 2500L
-                    )
-                }
+                recoverMainDisplayIfHijacked(appCtx, backend)
             }
             }
         }
@@ -458,7 +433,8 @@ object VirtualDisplayCollector {
         if (apkPath.isBlank()) return null
 
         val safeLife = maxLifeSec.coerceIn(3, 45)
-        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 720 1600 280 $safeLife"
+        val appProcBin = "\$(command -v app_process64 >/dev/null 2>&1 && echo app_process64 || echo app_process)"
+        val daemonCmd = "CLASSPATH='$apkPath' $appProcBin / com.waimaihub.app.privileged.HeadlessDisplayDaemon 720 1600 280 $safeLife"
         val sessionKey = "${tag.filter { it.isLetterOrDigit() || it == '_' }}_${sessionSeq.incrementAndGet()}"
 
         return when (backend) {
@@ -492,6 +468,17 @@ object VirtualDisplayCollector {
                 }
             }
             if (foundId > 0) {
+                // 持续异步排空守护进程后续 stdout/stderr，防止框架层日志打满 64KB 管道导致守护进程写阻塞无法响应 STOP
+                Thread({
+                    runCatching {
+                        while (reader.readLine() != null) {
+                            // drain
+                        }
+                    }
+                }, "vd-root-drain-$foundId").apply {
+                    isDaemon = true
+                    start()
+                }
                 HeadlessSession(foundId) {
                     runCatching {
                         proc.outputStream.write("STOP\n".toByteArray())
@@ -544,14 +531,54 @@ object VirtualDisplayCollector {
         }
     }
 
-    private fun isWaimaiHubForegroundOnMain(context: Context, backend: ShellBackend): Boolean {
+    private val TAKEOUT_TARGET_PKGS = listOf(
+        "com.sankuai.meituan",
+        "me.ele",
+        "com.taobao.taobao",
+        "com.jingdong.app.mall",
+        "com.jingdong.pdj"
+    )
+
+    /**
+     * 精准检测主屏 Display #0 的栈顶是否被目标外卖官方 App 意外跳板抢占：
+     * - 避免 `-m 6` 在双路虚拟屏并发时被副屏 Activity 占满而截断主屏信息；
+     * - 若用户主动切到了系统桌面或微信等其他应用（主屏并非被外卖 App 抢占），绝不执行 am start 强拽用户回 WaimaiHub。
+     */
+    private fun recoverMainDisplayIfHijacked(context: Context, backend: ShellBackend) {
         val out = PrivilegedShell.runWithBackend(
             backend,
-            "dumpsys activity activities | grep -E -m 6 'topResumedActivity|mResumedActivity|ResumedActivity'",
+            "dumpsys activity activities | grep -E 'Display #[0-9]+|topResumedActivity=|ResumedActivity:'",
             timeoutMs = 2500L
         ).output
-        if (out.isBlank()) return true
-        return out.contains(context.packageName)
+        if (out.isBlank()) return
+        var currentDisplay = -1
+        var mainTopLine = ""
+        for (rawLine in out.lineSequence()) {
+            val line = rawLine.trim()
+            val dispMatch = Regex("""Display #(\d+)""").find(line)
+            if (dispMatch != null) {
+                currentDisplay = dispMatch.groupValues[1].toIntOrNull() ?: -1
+                continue
+            }
+            if ((currentDisplay == 0 || currentDisplay == -1) &&
+                (line.contains("topResumedActivity=") || line.contains("ResumedActivity:"))
+            ) {
+                if (mainTopLine.isEmpty()) {
+                    mainTopLine = line
+                }
+                if (currentDisplay == 0) break
+            }
+        }
+        val hijackedByTakeout = mainTopLine.isNotBlank() &&
+            !mainTopLine.contains(context.packageName) &&
+            TAKEOUT_TARGET_PKGS.any { mainTopLine.contains(it) }
+        if (hijackedByTakeout) {
+            PrivilegedShell.runWithBackend(
+                backend,
+                "am start --display 0 -f 0x20000000 -n ${context.packageName}/.MainActivity >/dev/null 2>&1 || true",
+                timeoutMs = 2500L
+            )
+        }
     }
 
     private fun ensureCompanionEnabled(context: Context, backend: ShellBackend) {

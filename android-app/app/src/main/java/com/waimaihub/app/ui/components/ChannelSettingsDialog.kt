@@ -153,12 +153,19 @@ fun ChannelCenterDialog(
                 // Tier 4 · LSPosed
                 TierStatusRow(
                     title = "Tier 4 · LSPosed 旗舰直读",
-                    ready = caps.lsposedActive,
-                    statusText = if (caps.lsposedActive) "已激活" else "未检测到激活",
-                    detail = if (caps.lsposedActive) {
-                        "仅作用于 6 个官方外卖 App，进店自动直读全量菜单 JSON（0 划屏、0 风控）"
-                    } else {
-                        "在 LSPosed 管理器启用 WaimaiHub 并勾选美团/饿了么/淘宝/京东 6 个作用域后重启目标 App 即可生效"
+                    ready = caps.lsposedActive && caps.canRunVirtualDisplay,
+                    statusText = when {
+                        caps.lsposedActive && caps.canRunVirtualDisplay -> "已激活"
+                        caps.lsposedActive -> "已激活·待授Root/ADB"
+                        else -> "未检测到激活"
+                    },
+                    detail = when {
+                        caps.lsposedActive && caps.canRunVirtualDisplay ->
+                            "仅作用于 6 个官方外卖 App，后台虚拟屏进店自动直读全量菜单 JSON（0 划屏、0 风控）"
+                        caps.lsposedActive ->
+                            "已收到 LSPosed 模块心跳，但 WaimaiHub 本体尚未取得 Root / 无线ADB / Shizuku 权限来创建后台虚拟屏，请在 KernelSU/Magisk 中授予 WaimaiHub Root 权限后点右上角「刷新检测」"
+                        else ->
+                            "在 LSPosed 管理器启用 WaimaiHub 并勾选美团/饿了么/淘宝/京东 6 个作用域后重启目标 App 即可生效"
                     }
                 )
 

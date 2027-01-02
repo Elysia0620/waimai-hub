@@ -80,7 +80,8 @@ data class ChannelCapabilities(
             vdSelfTestStatus != VD_TEST_FAILED
 
     fun isTierReady(tier: ChannelTier): Boolean = when (tier) {
-        ChannelTier.TIER4_LSPOSED -> lsposedActive
+        // Tier 4 后台自动直采需要 LSPosed 已激活 + 具备任一虚拟屏拉起后端（Root / 无线ADB / Shizuku），防止无后端时挂着 T4 绿标却静默退化到 H5 WebView
+        ChannelTier.TIER4_LSPOSED -> lsposedActive && canRunVirtualDisplay
         ChannelTier.TIER3_ROOT_VD -> hasRoot
         ChannelTier.TIER2_WIRELESS_ADB -> wirelessAdbConnected
         ChannelTier.TIER1_SHIZUKU -> shizukuRunning && shizukuAuthorized

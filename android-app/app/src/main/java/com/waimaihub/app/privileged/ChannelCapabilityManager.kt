@@ -64,8 +64,14 @@ object ChannelCapabilityManager {
     suspend fun refresh(context: Context, forceRootProbe: Boolean = false): ChannelCapabilities {
         val appCtx = context.applicationContext
         return withContext(Dispatchers.IO) {
-            val (hasRoot, rootInfo) = PrivilegedShell.detectRoot(forceRefresh = forceRootProbe)
             val lsposedActive = XposedStatusBridge.isModuleActive()
+            var (hasRoot, rootInfo) = PrivilegedShell.detectRoot(forceRefresh = forceRootProbe)
+            // 若检测到 LSPosed 已激活但当前缓存为无 Root，主动强制探测一次 su 以拉起 KernelSU/Magisk 授权框，避免卡在“有 LSPosed 却无虚拟屏后端”
+            if (lsposedActive && !hasRoot && !forceRootProbe) {
+                val retry = PrivilegedShell.detectRoot(forceRefresh = true)
+                hasRoot = retry.first
+                rootInfo = retry.second
+            }
             val lsposedLastPushAt = XposedStatusBridge.lastPushTimestampMs()
             val adbPaired = WirelessAdbManager.hasSavedIdentity(appCtx)
             val adbConnected = WirelessAdbManager.isConnected()
@@ -155,7 +161,7 @@ object ChannelCapabilityManager {
             }
         }
         return when {
-            caps.lsposedActive -> ChannelTier.TIER4_LSPOSED
+            caps.lsposedActive && caps.canRunVirtualDisplay -> ChannelTier.TIER4_LSPOSED
             caps.hasRoot -> ChannelTier.TIER3_ROOT_VD
             caps.wirelessAdbConnected -> ChannelTier.TIER2_WIRELESS_ADB
             caps.shizukuRunning && caps.shizukuAuthorized -> ChannelTier.TIER1_SHIZUKU
