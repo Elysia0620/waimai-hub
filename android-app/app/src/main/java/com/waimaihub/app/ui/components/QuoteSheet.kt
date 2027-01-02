@@ -80,10 +80,30 @@ fun QuoteResultOverlay(
     onCopyAndGo: (PlatformQuoteResult) -> Unit,
     onCopyOnly: () -> Unit
 ) {
-    val winner = quote.results.firstOrNull { it.platform == quote.cheapestPlatform && it.status == "OK" }
-        ?: quote.results.firstOrNull { it.status == "OK" }
-    val okList = remember(quote.results) {
-        quote.results
+    // 支持用户一键微调各平台手头私域膨胀红包 / 会员神券额外立减额，毫秒级实时重算全网最省推荐平台
+    var extraUserCoupons by remember(quote.requestId) {
+        mutableStateOf(mapOf("meituan" to 0.0, "eleme" to 0.0, "jd" to 0.0))
+    }
+    val adjustedResults = remember(quote.results, extraUserCoupons) {
+        quote.results.map { res ->
+            val extra = (extraUserCoupons[res.platform] ?: 0.0).coerceAtLeast(0.0)
+            val b = res.breakdown
+            if (b == null || res.status != "OK" || extra <= 0.001) {
+                res
+            } else {
+                val baseBeforeExtra = (b.finalPrice + b.extraUserCouponDiscount).coerceAtLeast(0.0)
+                val nextFinal = (kotlin.math.round((baseBeforeExtra - extra).coerceAtLeast(0.0) * 100.0) / 100.0)
+                res.copy(
+                    breakdown = b.copy(
+                        extraUserCouponDiscount = extra,
+                        finalPrice = nextFinal
+                    )
+                )
+            }
+        }
+    }
+    val okList = remember(adjustedResults) {
+        adjustedResults
             .filter { it.status == "OK" && it.breakdown != null }
             .sortedWith(
                 compareBy<PlatformQuoteResult> { (it.breakdown?.belowMinOrderGap ?: 0.0) > 0.005 }
@@ -91,11 +111,21 @@ fun QuoteResultOverlay(
                     .thenBy { it.breakdown?.finalPrice ?: Double.MAX_VALUE }
             )
     }
+    val winner = okList.firstOrNull()
+    val dynamicMaxSavings = remember(okList) {
+        val comparable = okList.filter { (it.breakdown?.belowMinOrderGap ?: 0.0) <= 0.005 && it.missingItems.isEmpty() }
+            .ifEmpty { okList }
+        if (comparable.size >= 2) {
+            val hi = comparable.maxOf { it.breakdown?.finalPrice ?: 0.0 }
+            val lo = comparable.minOf { it.breakdown?.finalPrice ?: 0.0 }
+            (kotlin.math.round((hi - lo).coerceAtLeast(0.0) * 100.0) / 100.0)
+        } else 0.0
+    }
     val maxPrice = okList.maxOfOrNull { it.breakdown?.finalPrice ?: 0.0 }?.coerceAtLeast(1.0) ?: 1.0
     val bestPrice = winner?.breakdown?.finalPrice ?: 0.0
     val winnerBrand = winner?.let { PlatformBrands.of(it.platform) }
-    val allItemIds = remember(quote.results) {
-        quote.results.flatMap { it.itemLines }.distinctBy { it.unifiedId }
+    val allItemIds = remember(adjustedResults) {
+        adjustedResults.flatMap { it.itemLines }.distinctBy { it.unifiedId }
     }
 
     Box(
@@ -204,13 +234,13 @@ fun QuoteResultOverlay(
                                             )
                                         }
                                     }
-                                    if (quote.maxSavings > 0.01) {
+                                    if (dynamicMaxSavings > 0.01) {
                                         Surface(
                                             shape = RoundedCornerShape(99.dp),
                                             color = Color(0xFFFFD84D)
                                         ) {
                                             Text(
-                                                text = "立省 ¥${formatMoney(quote.maxSavings)}",
+                                                text = "立省 ¥${formatMoney(dynamicMaxSavings)}",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.ExtraBold,
                                                 color = Color(0xFF3E2600),
@@ -241,7 +271,7 @@ fun QuoteResultOverlay(
 
                                 val b = winner.breakdown
                                 val deliveryNet = (b.deliveryFee - b.deliveryDiscount).coerceAtLeast(0.0)
-                                val totalOff = b.shopDiscount + b.platformCouponDiscount
+                                val totalOff = b.shopDiscount + b.platformCouponDiscount + b.extraUserCouponDiscount
                                 Text(
                                     text = buildString {
                                         append("菜品 ¥${formatMoney(b.goodsPrice)} · 打包 ¥${formatMoney(b.packageFee)} · 配送 ")
@@ -332,9 +362,100 @@ fun QuoteResultOverlay(
                         }
                     }
 
+                    // 2b. 个人私域膨胀神券 / 会员红包快捷微调栏（实时重算赢家）
+                    val tunablePlatforms = remember(adjustedResults) {
+                        adjustedResults.filter { it.status == "OK" && it.breakdown != null }
+                    }
+                    if (tunablePlatforms.isNotEmpty()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = WaimaiColors.SurfaceCard,
+                            border = BorderStroke(0.7.dp, WaimaiColors.BorderHairline)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("手头额外红包 / 膨胀神券抵扣", style = MaterialTheme.typography.titleSmall, color = WaimaiColors.TextPrimary)
+                                    if (extraUserCoupons.values.any { it > 0.01 }) {
+                                        Text(
+                                            text = "重置",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = WaimaiColors.BrandOrange,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .clickable {
+                                                    extraUserCoupons = mapOf("meituan" to 0.0, "eleme" to 0.0, "jd" to 0.0)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "若某平台卡包另有私域神券/会员红包，点选下方金额即可实时计入到手价（特价爆品已自动排除店铺满减双扣）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = WaimaiColors.TextTertiary
+                                )
+                                tunablePlatforms.forEach { r ->
+                                    val curExtra = extraUserCoupons[r.platform] ?: 0.0
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = PlatformBrands.of(r.platform).cnName,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = WaimaiColors.TextPrimary,
+                                            modifier = Modifier.width(50.dp)
+                                        )
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            listOf(-1.0 to "-1", 1.0 to "+1", 3.0 to "+3", 5.0 to "+5").forEach { (delta, lbl) ->
+                                                Surface(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(7.dp))
+                                                        .clickable {
+                                                            val next = (curExtra + delta).coerceIn(0.0, 50.0)
+                                                            extraUserCoupons = extraUserCoupons + (r.platform to next)
+                                                        },
+                                                    shape = RoundedCornerShape(7.dp),
+                                                    color = WaimaiColors.SurfaceSubtle
+                                                ) {
+                                                    Text(
+                                                        text = lbl,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = WaimaiColors.TextPrimary,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = if (curExtra > 0.01) "-¥${formatMoney(curExtra)}" else "¥0",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (curExtra > 0.01) WaimaiColors.DealGreenDark else WaimaiColors.TextTertiary,
+                                                textAlign = TextAlign.End,
+                                                modifier = Modifier.width(54.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // 3. 逐品三平台价目对照表（一眼看懂哪道菜在哪个平台更便宜）
                     if (allItemIds.isNotEmpty()) {
-                        val activePlats = quote.results.filter { it.status == "OK" }
+                        val activePlats = adjustedResults.filter { it.status == "OK" }
                         if (activePlats.isNotEmpty()) {
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
@@ -419,7 +540,7 @@ fun QuoteResultOverlay(
                     }
 
                     // 4. 各平台详细费用拆解卡
-                    quote.results.forEach { res ->
+                    adjustedResults.forEach { res ->
                         PlatformBreakdownCard(
                             result = res,
                             isRecommended = res.platform == winner?.platform,
@@ -546,11 +667,17 @@ private fun PlatformBreakdownCard(
                         value = if (netDeliv <= 0.01) "免配送" else "¥${formatMoney(netDeliv)}",
                         highlightGreen = netDeliv <= 0.01
                     )
+                    if (b.discountExcludedAmount > 0.01 && b.shopDiscount <= 0.01 && result.promoSummary.contains("不叠满减")) {
+                        CostRow("店铺满减（特价品不计门槛）", "未达正价门槛")
+                    }
                     if (b.shopDiscount > 0.01) {
                         CostRow("店铺满减", "-¥${formatMoney(b.shopDiscount)}", highlightGreen = true)
                     }
                     if (b.platformCouponDiscount > 0.01) {
                         CostRow(b.selectedCoupon?.title ?: "平台神券", "-¥${formatMoney(b.platformCouponDiscount)}", highlightGreen = true)
+                    }
+                    if (b.extraUserCouponDiscount > 0.01) {
+                        CostRow("手头额外红包/神券", "-¥${formatMoney(b.extraUserCouponDiscount)}", highlightGreen = true)
                     }
                 }
 

@@ -6,11 +6,15 @@ import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import com.waimaihub.app.companion.WaimaiCompanionService
 import com.waimaihub.app.xposed.XposedStatusBridge
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 五档权限自动检测与通道择优中枢：
@@ -20,13 +24,41 @@ import kotlinx.coroutines.withContext
 object ChannelCapabilityManager {
     private val _capabilities = MutableStateFlow(ChannelCapabilities())
     val capabilities: StateFlow<ChannelCapabilities> = _capabilities.asStateFlow()
+    private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val silentAdbConnecting = AtomicBoolean(false)
+    private val silentVdTesting = AtomicBoolean(false)
     @Volatile
     private var lastAutoBootstrapAt: Long = 0L
+    @Volatile
+    private var lastSilentAdbAttemptAt: Long = 0L
 
     fun init(context: Context) {
         val appCtx = context.applicationContext
         WirelessAdbManager.init(appCtx)
         ShizukuShellBridge.init(appCtx)
+        triggerSilentWirelessAdbReconnect(appCtx)
+    }
+
+    private fun triggerSilentWirelessAdbReconnect(appCtx: Context) {
+        val now = System.currentTimeMillis()
+        if (now - lastSilentAdbAttemptAt < 12_000L) return
+        if (!WirelessAdbManager.hasSavedIdentity(appCtx) || WirelessAdbManager.isConnected()) return
+        if (!silentAdbConnecting.compareAndSet(false, true)) return
+        lastSilentAdbAttemptAt = now
+        bgScope.launch {
+            try {
+                val (hasRoot, _) = PrivilegedShell.detectRoot(forceRefresh = false)
+                if (!hasRoot && !WirelessAdbManager.isConnected()) {
+                    val ok = WirelessAdbManager.tryAutoConnectBlocking(appCtx, timeoutMs = 3200L)
+                    if (ok) {
+                        WirelessAdbManager.runPostConnectBootstrap(appCtx)
+                        refresh(appCtx, forceRootProbe = false)
+                    }
+                }
+            } finally {
+                silentAdbConnecting.set(false)
+            }
+        }
     }
 
     suspend fun refresh(context: Context, forceRootProbe: Boolean = false): ChannelCapabilities {
@@ -37,6 +69,9 @@ object ChannelCapabilityManager {
             val lsposedLastPushAt = XposedStatusBridge.lastPushTimestampMs()
             val adbPaired = WirelessAdbManager.hasSavedIdentity(appCtx)
             val adbConnected = WirelessAdbManager.isConnected()
+            if (!hasRoot && adbPaired && !adbConnected) {
+                triggerSilentWirelessAdbReconnect(appCtx)
+            }
             val adbEndpoint = WirelessAdbManager.connectedEndpoint()
             val shizukuInstalled = ShizukuShellBridge.isInstalled(appCtx)
             val shizukuRunning = ShizukuShellBridge.isBinderAlive()
@@ -73,10 +108,18 @@ object ChannelCapabilityManager {
             val selectedMode = ChannelPreferenceStore.getSelectedMode(appCtx)
             val bootRecover = ChannelPreferenceStore.isBootAutoRecoverEnabled(appCtx)
             val vdPrimary = ChannelPreferenceStore.isVirtualDisplayPrimaryEnabled(appCtx)
-            var vdTestStatus = ChannelPreferenceStore.getVdSelfTestStatus(appCtx)
+            val vdTestStatus = ChannelPreferenceStore.getVdSelfTestStatus(appCtx)
             if (bootstrapBackend != null && vdPrimary && vdTestStatus == ChannelCapabilities.VD_TEST_UNKNOWN) {
-                val passed = VirtualDisplayCollector.runSafetySelfTest(appCtx, bootstrapBackend)
-                vdTestStatus = if (passed) ChannelCapabilities.VD_TEST_PASSED else ChannelCapabilities.VD_TEST_FAILED
+                if (silentVdTesting.compareAndSet(false, true)) {
+                    bgScope.launch {
+                        try {
+                            VirtualDisplayCollector.runSafetySelfTest(appCtx, bootstrapBackend)
+                            refresh(appCtx, forceRootProbe = false)
+                        } finally {
+                            silentVdTesting.set(false)
+                        }
+                    }
+                }
             }
 
             val draft = ChannelCapabilities(
@@ -140,20 +183,7 @@ object ChannelCapabilityManager {
 
     private fun enableCompanionWithBackend(context: Context, backend: ShellBackend) {
         val comp = WaimaiCompanionService.componentName(context)
-        val cmd = """
-            cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
-            if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
-              next="$comp"
-            else
-              case ":${'$'}cur:" in
-                *":$comp:"*) next="${'$'}cur" ;;
-                *) next="${'$'}cur:$comp" ;;
-              esac
-            fi
-            settings put secure enabled_accessibility_services "${'$'}next"
-            settings put secure accessibility_enabled 1
-        """.trimIndent()
-        PrivilegedShell.runWithBackend(backend, cmd, timeoutMs = 5000L)
+        PrivilegedShell.enableAccessibilityComponent(backend, comp, timeoutMs = 5000L)
         runCatching { Thread.sleep(260L) }
     }
 }

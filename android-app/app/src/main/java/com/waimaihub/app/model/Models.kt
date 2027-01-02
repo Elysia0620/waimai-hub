@@ -111,6 +111,7 @@ data class CartPlatformSku(
     val spuId: String? = null,
     val name: String,
     val unitPrice: Double,
+    val originalPrice: Double = 0.0,
     val packageFee: Double,
     val specLabel: String = ""
 )
@@ -150,6 +151,8 @@ data class QuoteBreakdown(
     val deliveryDiscount: Double = 0.0,
     val shopDiscount: Double = 0.0,
     val platformCouponDiscount: Double = 0.0,
+    val extraUserCouponDiscount: Double = 0.0,
+    val discountExcludedAmount: Double = 0.0,
     val selectedCoupon: CouponCandidate? = null,
     val minOrderPrice: Double = 0.0,
     val belowMinOrderGap: Double = 0.0,
@@ -160,10 +163,12 @@ data class QuoteBreakdown(
 data class QuoteItemLine(
     val unifiedId: String,
     val displayName: String,
+    val platformSkuName: String = "",
     val quantity: Int,
     val specLabel: String = "",
     val unitPrice: Double? = null,
     val packageFee: Double = 0.0,
+    val isDiscounted: Boolean = false,
     val matched: Boolean = false
 )
 

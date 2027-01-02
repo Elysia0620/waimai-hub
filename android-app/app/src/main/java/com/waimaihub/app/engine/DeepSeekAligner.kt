@@ -296,7 +296,7 @@ class DeepSeekAligner(context: Context) {
                 val cand = tokens[j]
                 val sim = PlatformParsers.textSimilarity(anchor.norm, cand.norm)
                 val charHit = anchor.norm.toSet().intersect(cand.norm.toSet()).size
-                if (sim >= 0.20 || (charHit >= 1 && abs(anchor.dish.price - cand.dish.price) <= 15.0)) {
+                if (sim >= 0.32 || (charHit >= 2 && sim >= 0.20 && abs(anchor.dish.price - cand.dish.price) <= 9.0)) {
                     related.add(j to sim)
                 }
             }

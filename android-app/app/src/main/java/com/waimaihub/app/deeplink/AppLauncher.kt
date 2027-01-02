@@ -9,8 +9,20 @@ import android.widget.Toast
 import com.waimaihub.app.model.SelectedCartItem
 
 object AppLauncher {
-    fun copyCartSummary(context: Context, items: List<SelectedCartItem>, toastMsg: String = "已复制菜品清单，正在跳转下单") {
-        val text = items.joinToString("\n") { "${it.displayName} x${it.quantity}" }
+    fun copyCartSummary(
+        context: Context,
+        items: List<SelectedCartItem>,
+        targetPlatform: String? = null,
+        toastMsg: String = "已复制菜品清单，正在跳转下单"
+    ) {
+        val text = items.joinToString("\n") { item ->
+            val platSku = targetPlatform?.let { item.platformSkus[it] }
+            val realName = platSku?.name?.trim()?.takeIf { it.isNotBlank() } ?: item.displayName
+            val spec = (platSku?.specLabel?.ifBlank { item.specLabel } ?: item.specLabel).trim()
+            val fullTitle = if (spec.isNotBlank() && !realName.contains(spec)) "$realName（$spec）" else realName
+            val missTag = if (targetPlatform != null && platSku == null) " [该平台待店内搜]" else ""
+            "$fullTitle x${item.quantity}$missTag"
+        }
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText("WaimaiHub清单", text))
         Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
@@ -164,11 +176,11 @@ object AppLauncher {
                 true
             }.getOrDefault(false)
             if (launched) {
-                copyCartSummary(context, items, "已复制菜品清单，正在跳转下单")
+                copyCartSummary(context, items, targetPlatform = platform, toastMsg = "已复制该平台真实菜名清单，正在跳转下单")
                 return true
             }
         }
-        copyCartSummary(context, items, "未检测到对应客户端，已复制清单并在内嵌页打开")
+        copyCartSummary(context, items, targetPlatform = platform, toastMsg = "未检测到对应客户端，已复制清单并在内嵌页打开")
         return false
     }
 

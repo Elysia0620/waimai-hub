@@ -1705,9 +1705,9 @@ object PlatformParsers {
         "奈雪的茶" to listOf("奈雪的茶", "奈雪")
     )
 
-    private val branchRegionNoiseRe = Regex("""(浙江省|江苏省|广东省|上海市|北京市|深圳市|广州市|杭州市|南京市|成都市|武汉市|重庆市|天津市|苏州市|上海|北京|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州)""")
-    private val branchSuffixNoiseRe = Regex("""(旗舰店|专卖店|外卖店|专送店|直营店|形象店|概念店|标准店|餐厅|门店|分店|餐饮店|奶茶店|咖啡店|饮品店|店)$""")
-    private val shopTailNoiseRe = Regex("""(宅急送|麦乐送|专星送|外卖|专送|官方|旗舰店|餐厅|门店|奶茶店|咖啡店|饮品店|美食|小吃|快餐)""")
+    private val branchRegionNoiseRe = Regex("""(华东|华南|华北|华中|华西|西南|西北|东北|浙江省|江苏省|广东省|上海市|北京市|深圳市|广州市|杭州市|南京市|成都市|武汉市|重庆市|天津市|苏州市|上海|北京|深圳|广州|杭州|南京|成都|武汉|重庆|天津|苏州)""")
+    private val branchSuffixNoiseRe = Regex("""(dt餐厅|dt店|得来速餐厅|得来速店|汽车餐厅|甜品站|精选店|旗舰店|专卖店|外卖店|专送店|直营店|形象店|概念店|标准店|餐厅|门店|分店|餐饮店|奶茶店|咖啡店|饮品店|店)+$""", RegexOption.IGNORE_CASE)
+    private val shopTailNoiseRe = Regex("""^(华东|华南|华北|华中|华西|西南|西北|东北)|(宅急送|麦乐送|专星送|外卖|专送|官方|旗舰店|dt餐厅|得来速餐厅|餐厅|门店|奶茶店|咖啡店|饮品店|美食|小吃|快餐)""", RegexOption.IGNORE_CASE)
 
     data class ShopBrandBranch(
         val brand: String,
@@ -1836,13 +1836,13 @@ object PlatformParsers {
             if (a.distanceMeters != null && b.distanceMeters != null && abs(a.distanceMeters - b.distanceMeters) <= 450.0) {
                 return max(score, 0.86)
             }
-            // 若两家分店都写明了不同路名/商圈，且距离相差 > 750m，大概率是不同分店，避免错误强绑
+            // 若两家分店都写明了不同路名/商圈，且无近距证明（距离缺失或距离相差 > 750m），绝不保底强绑成同一家店
             val bothNamedDiffBranch = pa.branch.isNotBlank() && pb.branch.isNotBlank() && branchSim < 0.25
             val distDiff = if (a.distanceMeters != null && b.distanceMeters != null) abs(a.distanceMeters - b.distanceMeters) else null
-            if (bothNamedDiffBranch && distDiff != null && distDiff > 750.0) {
+            if (bothNamedDiffBranch && (distDiff == null || distDiff > 750.0)) {
                 return min(score, 0.52)
             }
-            val withinCloseArea = distDiff == null || distDiff <= 1200.0
+            val withinCloseArea = distDiff != null && distDiff <= 1200.0
             return if (withinCloseArea) max(score, 0.62) else score
         }
 
@@ -2265,11 +2265,14 @@ object PlatformParsers {
         platformName: String,
         shop: PlatformShopCandidate,
         items: List<SelectedCartItem>,
-        elapsedMs: Long
+        elapsedMs: Long,
+        extraUserCoupon: Double = 0.0
     ): PlatformQuoteResult {
         val missing = mutableListOf<String>()
         val itemLines = mutableListOf<QuoteItemLine>()
         var goodsPrice = 0.0
+        var fullReductionEligibleGoods = 0.0
+        var discountedGoods = 0.0
         var packageFee = 0.0
 
         for (item in items) {
@@ -2280,24 +2283,35 @@ object PlatformParsers {
                     QuoteItemLine(
                         unifiedId = item.unifiedId,
                         displayName = item.displayName,
+                        platformSkuName = "",
                         quantity = item.quantity,
                         specLabel = item.specLabel,
                         unitPrice = null,
                         packageFee = 0.0,
+                        isDiscounted = false,
                         matched = false
                     )
                 )
             } else {
-                goodsPrice += sku.unitPrice * item.quantity
+                val lineGoods = sku.unitPrice * item.quantity
+                val isDisc = sku.originalPrice > sku.unitPrice + 0.05
+                goodsPrice += lineGoods
+                if (isDisc) {
+                    discountedGoods += lineGoods
+                } else {
+                    fullReductionEligibleGoods += lineGoods
+                }
                 packageFee += sku.packageFee * item.quantity
                 itemLines.add(
                     QuoteItemLine(
                         unifiedId = item.unifiedId,
                         displayName = item.displayName,
+                        platformSkuName = sku.name,
                         quantity = item.quantity,
-                        specLabel = item.specLabel,
+                        specLabel = sku.specLabel.ifBlank { item.specLabel },
                         unitPrice = sku.unitPrice,
                         packageFee = sku.packageFee,
+                        isDiscounted = isDisc,
                         matched = true
                     )
                 )
@@ -2305,18 +2319,21 @@ object PlatformParsers {
         }
 
         goodsPrice = round2(goodsPrice)
+        fullReductionEligibleGoods = round2(fullReductionEligibleGoods)
+        discountedGoods = round2(discountedGoods)
         packageFee = round2(packageFee)
-        val baseTotal = round2(goodsPrice + packageFee)
+        val orderSubtotal = round2(goodsPrice + packageFee)
 
+        // 三平台真实结算规则：已享单品特价/爆品折扣的商品（originalPrice > unitPrice）与打包费默认不计入店铺满减门槛，防止“特价菜+店铺满减”虚假双扣
         val bestFr = shop.fullReductions
-            .filter { baseTotal >= it.threshold }
+            .filter { fullReductionEligibleGoods >= it.threshold }
             .maxByOrNull { it.discount }
         val shopDiscount = round2(bestFr?.discount ?: 0.0)
 
         val deliveryFee = round2(max(shop.originalDeliveryFee, shop.baseDeliveryFee))
         val deliveryDiscount = round2(max(0.0, deliveryFee - shop.baseDeliveryFee))
 
-        val afterFr = round2(max(0.0, baseTotal - shopDiscount))
+        val afterFr = round2(max(0.0, goodsPrice - shopDiscount))
         val bestCoupon = shop.coupons
             .filter { cp ->
                 cp.usable && !cp.isDeliveryCoupon && afterFr >= cp.threshold &&
@@ -2324,24 +2341,25 @@ object PlatformParsers {
             }
             .maxByOrNull { it.discount }
         val couponDiscount = round2(bestCoupon?.discount ?: 0.0)
+        val extraOff = round2(extraUserCoupon.coerceAtLeast(0.0))
 
         val finalPrice = round2(
-            goodsPrice + packageFee + (deliveryFee - deliveryDiscount) - shopDiscount - couponDiscount
+            max(0.0, goodsPrice + packageFee + (deliveryFee - deliveryDiscount) - shopDiscount - couponDiscount - extraOff)
         )
 
-        val belowMinGap = if (shop.minOrderPrice > 0 && baseTotal < shop.minOrderPrice) {
-            round2(shop.minOrderPrice - baseTotal)
+        val belowMinGap = if (shop.minOrderPrice > 0 && goodsPrice < shop.minOrderPrice) {
+            round2(shop.minOrderPrice - goodsPrice)
         } else 0.0
 
         val tips = mutableListOf<ThresholdTip>()
         shop.fullReductions
-            .filter { it.threshold > baseTotal && it.discount > shopDiscount }
+            .filter { it.threshold > fullReductionEligibleGoods && it.discount > shopDiscount }
             .forEach { fr ->
-                val gap = round2(fr.threshold - baseTotal)
+                val gap = round2(fr.threshold - fullReductionEligibleGoods)
                 val extra = round2(fr.discount - shopDiscount)
                 val net = round2(extra - gap)
                 if (gap <= 8.0 && net > 0.0) {
-                    tips.add(ThresholdTip(gap, extra, net, "再凑 ¥$gap 触发满${fr.threshold.toInt()}减${fr.discount.toInt()}，净省 ¥$net"))
+                    tips.add(ThresholdTip(gap, extra, net, "再凑正价品 ¥$gap 触发满${fr.threshold.toInt()}减${fr.discount.toInt()}，净省 ¥$net"))
                 }
             }
         shop.coupons
@@ -2358,6 +2376,9 @@ object PlatformParsers {
 
         val promoSummary = buildList {
             if (shop.minOrderPrice > 0) add("起送¥${shop.minOrderPrice.toInt()}")
+            if (discountedGoods > 0.01 && shop.fullReductions.isNotEmpty()) {
+                add("特价品¥${round2(discountedGoods)}不叠满减")
+            }
             if (shop.fullReductions.isNotEmpty()) add("满减:" + shop.fullReductions.take(2).joinToString("/") { "${it.threshold.toInt()}减${it.discount.toInt()}" })
             if (bestCoupon != null) add("已用:${bestCoupon.title}")
         }.joinToString(" · ")
@@ -2380,6 +2401,8 @@ object PlatformParsers {
                 deliveryDiscount = deliveryDiscount,
                 shopDiscount = shopDiscount,
                 platformCouponDiscount = couponDiscount,
+                extraUserCouponDiscount = extraOff,
+                discountExcludedAmount = discountedGoods,
                 selectedCoupon = bestCoupon,
                 minOrderPrice = shop.minOrderPrice,
                 belowMinOrderGap = belowMinGap,

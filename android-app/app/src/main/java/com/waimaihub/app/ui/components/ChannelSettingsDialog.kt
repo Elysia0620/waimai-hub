@@ -413,7 +413,7 @@ fun ChannelCenterDialog(
                         }
                         Text(
                             text = if (caps.hasRoot) {
-                                "Root 模式：重启后自动开启本地 adbd 5555 端口并保活无障碍伴侣。"
+                                "Root 模式：重启后通过 su 静默保活无障碍伴侣与系统设置授权（不开放任何网络 ADB 端口，公共 Wi-Fi 安全隔离）。"
                             } else {
                                 val wssText = if (caps.writeSecureSettingsGranted) "已获 WRITE_SECURE_SETTINGS" else "连上无线 ADB/Shizuku 后自动授 WRITE_SECURE_SETTINGS"
                                 "无 Root 模式（$wssText）：重启连 Wi-Fi 后尝试自动开启无线调试并静默重连，受限时弹一键直达通知。"

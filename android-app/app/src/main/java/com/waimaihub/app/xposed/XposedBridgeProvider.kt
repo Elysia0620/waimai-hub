@@ -118,19 +118,11 @@ class XposedBridgeProvider : ContentProvider() {
                 val payload = extractPayload(extras)
                 val shopHint = extras?.getString("shopName").orEmpty()
                 val urlHint = extras?.getString("url").orEmpty()
-                if (kind == "diag") {
-                    val safe = payload.replace(Regex("""[A-Za-z0-9_-]{32,}"""), "<RED>").take(420)
-                    Log.i(TAG, "DIAG [$platform] url=${urlHint.take(90)} body=$safe")
-                    return Bundle().apply { putBoolean("ok", true) }
-                }
-                if (platform.isBlank() || payload.length < 200) {
-                    if (payload.isNotBlank()) {
-                        Log.i(TAG, "SHORT [$platform/$kind] len=${payload.length} url=${urlHint.take(70)} body=${payload.take(180)}")
-                    }
+                if (kind == "diag" || platform.isBlank() || payload.length < 200) {
                     return Bundle().apply { putBoolean("ok", false) }
                 }
                 XposedStatusBridge.recordActivity(appCtx, caller, isDataPacket = true)
-                Log.i(TAG, "Push received [$platform/$kind] len=${payload.length} url=${urlHint.take(90)}")
+                Log.d(TAG, "Push received [$platform/$kind] len=${payload.length}")
                 worker.execute {
                     runCatching {
                         ingestPayload(platform, kind, payload, shopHint, urlHint)
@@ -186,7 +178,8 @@ class XposedBridgeProvider : ContentProvider() {
                             fullReductions = fr,
                             coupons = cp,
                             observedDishes = parsed.dishes,
-                            isFullMenuSample = true
+                            isFullMenuSample = true,
+                            fromNetworkHook = true
                         )
                         Log.i(TAG, "LSPosed ingested Meituan menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
@@ -225,7 +218,8 @@ class XposedBridgeProvider : ContentProvider() {
                             fullReductions = emptyList(),
                             coupons = emptyList(),
                             observedDishes = parsed.dishes,
-                            isFullMenuSample = true
+                            isFullMenuSample = true,
+                            fromNetworkHook = true
                         )
                         Log.i(TAG, "LSPosed ingested Eleme menu: ${parsed.dishes.size} dishes (shop=$name)")
                     }
@@ -277,7 +271,8 @@ class XposedBridgeProvider : ContentProvider() {
                                 promoTags = listOf("LSPosed直读"),
                                 fullReductions = emptyList(),
                                 coupons = extraCoupons,
-                                observedDishes = emptyList()
+                                observedDishes = emptyList(),
+                                fromNetworkHook = true
                             )
                         }
                     } else {

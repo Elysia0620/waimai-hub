@@ -19,10 +19,10 @@ import com.waimaihub.app.companion.WaimaiCompanionService
 import java.util.concurrent.Executors
 
 /**
- * 开机自动拉起 ADB 与保活无障碍伴侣：
- * - 有 Root：su 启 5555 端口 adbd + 自动恢复无障碍伴侣，100% 无感恢复；
- * - 无 Root：若已获 WRITE_SECURE_SETTINGS 且连上 Wi-Fi，尝试写入 adb_wifi_enabled=1 并静默重连内置无线 ADB；
- *   若受 Android 16/17 安全策略限制无法自动开启，则发送一键直达「开发者选项/无线调试」的通知。
+ * 开机自动拉起无线调试 ADB 与保活无障碍伴侣（严格控制在 BroadcastReceiver.goAsync 10s 安全红线内）：
+ * - 有 Root：直接通过 su 静默恢复无障碍伴侣与 WRITE_SECURE_SETTINGS（彻底废除高危的 0.0.0.0:5555 免密 adbd 暴露！）；
+ * - 无 Root：若已获 WRITE_SECURE_SETTINGS 且连上 Wi-Fi，尝试写入 adb_wifi_enabled=1 并限时静默重连内置无线 ADB；
+ *   若受系统安全策略限制无法自动开启，则发送一键直达「开发者选项/无线调试」的通知。
  */
 class BootRecoveryReceiver : BroadcastReceiver() {
 
@@ -62,23 +62,17 @@ class BootRecoveryReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         executor.execute {
             try {
-                // 等待网络与系统服务就绪
-                Thread.sleep(2500L)
+                // 控制总耗时 <= 6.5s，严格低于 Android BroadcastReceiver 10s 超时阈值
+                Thread.sleep(1000L)
                 val (hasRoot, _) = PrivilegedShell.detectRoot(forceRefresh = true)
                 if (hasRoot) {
-                    if (action != Intent.ACTION_MY_PACKAGE_REPLACED) {
-                        Log.i(TAG, "Root detected on boot; enabling local adbd:5555 and companion service")
-                        PrivilegedShell.runRootCommand(
-                            "setprop service.adb.tcp.port 5555; stop adbd; start adbd",
-                            timeoutMs = 6000L
-                        )
-                    }
+                    Log.i(TAG, "Root detected on boot; restoring companion service via su (no TCP 5555 exposure)")
                     WaimaiCompanionService.tryEnableViaRoot(appCtx)
                     ensureSelfWriteSecureSettings(appCtx, ShellBackend.ROOT)
                     return@execute
                 }
 
-                // 无 Root 路径：若此前配对过内置无线 ADB，尝试用 WRITE_SECURE_SETTINGS 自动打开无线调试并静默重连
+                // 无 Root 路径：若此前配对过内置无线 ADB，尝试用 WRITE_SECURE_SETTINGS 自动打开无线调试并限时重连
                 WirelessAdbManager.init(appCtx)
                 if (!WirelessAdbManager.hasSavedIdentity(appCtx)) {
                     return@execute
@@ -95,16 +89,16 @@ class BootRecoveryReceiver : BroadcastReceiver() {
                     }.getOrDefault(false)
                 }
 
-                if (enabledWifiAdb) {
-                    Thread.sleep(1800L)
-                    val reconnected = WirelessAdbManager.tryAutoConnectBlocking(appCtx, timeoutMs = 6000L)
+                if (enabledWifiAdb || isWifiConnected(appCtx)) {
+                    if (enabledWifiAdb) Thread.sleep(900L)
+                    val reconnected = WirelessAdbManager.tryAutoConnectBlocking(appCtx, timeoutMs = 3600L)
                     if (reconnected) {
+                        WirelessAdbManager.runPostConnectBootstrap(appCtx)
                         Log.i(TAG, "Wireless ADB silently reconnected after boot")
                         return@execute
                     }
                 }
 
-                // 被 Android 16/17 安全补丁拦截或 Wi-Fi 尚未就绪：发一键直达通知
                 postWirelessAdbReminder(appCtx)
             } catch (t: Throwable) {
                 Log.w(TAG, "Boot recovery error: ${t.message}")

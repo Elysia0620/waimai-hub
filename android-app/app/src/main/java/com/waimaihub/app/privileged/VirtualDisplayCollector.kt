@@ -11,11 +11,15 @@ import com.waimaihub.app.xposed.XposedStatusBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class VirtualDisplayCollectResult(
     val success: Boolean,
@@ -46,8 +50,16 @@ data class VirtualDisplaySearchResult(
  */
 object VirtualDisplayCollector {
     private const val TAG = "VirtualDisplayCollector"
-    private val collectMutex = Mutex()
+    private val selfTestMutex = Mutex()
+    private val platformMutexes = ConcurrentHashMap<String, Mutex>()
+    // 最多允许 2 路离屏虚拟屏受控并发：既消灭三平台 30~50s 串行排队，又保护 Android 12-15 / HyperOS SurfaceFlinger 显存与无障碍窗口树稳定
+    private val vdConcurrencySemaphore = Semaphore(2)
+    private val sessionSeq = AtomicLong(1L)
     private val VD_ID_RE = Regex("""VD_ID=(\d+)""")
+
+    private fun platformMutex(platform: String): Mutex {
+        return platformMutexes.computeIfAbsent(platform) { Mutex() }
+    }
 
     private class HeadlessSession(
         val displayId: Int,
@@ -60,10 +72,10 @@ object VirtualDisplayCollector {
      * 2 秒安全自检：创建空无头虚拟屏并确认主屏 Display 0 仍保持 ON 状态，通过后即允许全链路虚拟屏优先；
      * 若 ROM 不支持或触发异常，自动标记失败并无感回落 WebView 兜底。
      */
-    suspend fun runSafetySelfTest(context: Context, backend: ShellBackend): Boolean = collectMutex.withLock {
+    suspend fun runSafetySelfTest(context: Context, backend: ShellBackend): Boolean = selfTestMutex.withLock {
         withContext(Dispatchers.IO) {
             val appCtx = context.applicationContext
-            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 4)
+            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 4, tag = "selftest")
             if (session == null || session.displayId <= 0) {
                 ChannelPreferenceStore.setVdSelfTestStatus(appCtx, ChannelCapabilities.VD_TEST_FAILED)
                 return@withContext false
@@ -73,10 +85,11 @@ object VirtualDisplayCollector {
                 delay(350L)
                 val stateOut = PrivilegedShell.runWithBackend(
                     backend,
-                    "dumpsys display | grep -m 4 -E 'Display State=|mScreenState='",
+                    "dumpsys display | grep -m 4 -E 'Display State=|mScreenState=|mState='",
                     timeoutMs = 2500L
                 ).output
-                ok = stateOut.isBlank() || stateOut.contains("ON", ignoreCase = true)
+                // Fail-closed：必须确认主屏仍处于 ON 状态，空输出不盲判通过
+                ok = stateOut.isNotBlank() && stateOut.contains("ON", ignoreCase = true)
             } finally {
                 session.close()
             }
@@ -101,28 +114,29 @@ object VirtualDisplayCollector {
         lsposedActive: Boolean = false,
         lat: Double = 0.0,
         lng: Double = 0.0
-    ): VirtualDisplaySearchResult = collectMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val appCtx = context.applicationContext
-            if (!AppLauncher.isOfficialAppInstalled(appCtx, platform)) {
-                return@withContext VirtualDisplaySearchResult(
-                    success = false,
-                    usedDisplayId = -1,
-                    backend = backend,
-                    candidates = emptyList(),
-                    source = "none",
-                    message = "未安装官方客户端"
-                )
-            }
-            ensureCompanionEnabled(appCtx, backend)
-            if (lat != 0.0 || lng != 0.0) {
-                XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
-                if (platform == "jd") {
-                    XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+    ): VirtualDisplaySearchResult = platformMutex(platform).withLock {
+        vdConcurrencySemaphore.withPermit {
+            withContext(Dispatchers.IO) {
+                val appCtx = context.applicationContext
+                if (!AppLauncher.isOfficialAppInstalled(appCtx, platform)) {
+                    return@withContext VirtualDisplaySearchResult(
+                        success = false,
+                        usedDisplayId = -1,
+                        backend = backend,
+                        candidates = emptyList(),
+                        source = "none",
+                        message = "未安装官方客户端"
+                    )
                 }
-            }
+                ensureCompanionEnabled(appCtx, backend)
+                if (lat != 0.0 || lng != 0.0) {
+                    XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
+                    if (platform == "jd") {
+                        XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+                    }
+                }
 
-            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 20)
+                val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = 20, tag = "s_$platform")
             if (session == null || session.displayId <= 0) {
                 return@withContext VirtualDisplaySearchResult(
                     success = false,
@@ -244,6 +258,7 @@ object VirtualDisplayCollector {
                     )
                 }
             }
+            }
         }
     }
 
@@ -260,34 +275,35 @@ object VirtualDisplayCollector {
         lsposedActive: Boolean = false,
         lat: Double = 0.0,
         lng: Double = 0.0
-    ): VirtualDisplayCollectResult = collectMutex.withLock {
-        withContext(Dispatchers.IO) {
-            val appCtx = context.applicationContext
-            ensureCompanionEnabled(appCtx, backend)
-            if (lat != 0.0 || lng != 0.0) {
-                XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
-                if (platform == "jd") {
-                    XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+    ): VirtualDisplayCollectResult = platformMutex(platform).withLock {
+        vdConcurrencySemaphore.withPermit {
+            withContext(Dispatchers.IO) {
+                val appCtx = context.applicationContext
+                ensureCompanionEnabled(appCtx, backend)
+                if (lat != 0.0 || lng != 0.0) {
+                    XposedStatusBridge.updateCurrentGeo(appCtx, lat, lng)
+                    if (platform == "jd") {
+                        XposedStatusBridge.ensureJdGeoResolved(appCtx, lat, lng)
+                    }
                 }
-            }
 
-            val maxLife = if (platform == "meituan") 30 else 24
-            val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = maxLife)
-            if (session == null || session.displayId <= 0) {
-                return@withContext VirtualDisplayCollectResult(
-                    success = false,
-                    usedDisplayId = -1,
-                    usedVirtualDisplay = false,
-                    backend = backend,
-                    dishCount = 0,
-                    snapshot = null,
-                    message = "当前系统暂不支持无头离屏虚拟屏（已跳过，绝不抢占主屏）"
-                )
-            }
+                val maxLife = if (platform == "meituan") 28 else 22
+                val session = startHeadlessDisplay(appCtx, backend, maxLifeSec = maxLife, tag = "m_$platform")
+                if (session == null || session.displayId <= 0) {
+                    return@withContext VirtualDisplayCollectResult(
+                        success = false,
+                        usedDisplayId = -1,
+                        usedVirtualDisplay = false,
+                        backend = backend,
+                        dishCount = 0,
+                        snapshot = null,
+                        message = "当前系统暂不支持无头离屏虚拟屏（已跳过，绝不抢占主屏）"
+                    )
+                }
 
-            val displayId = session.displayId
-            val beforeCount = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
-            OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId, displayId)
+                val displayId = session.displayId
+                val beforeCount = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
+                val relayToken = OfficialAppCompanionStore.setActiveRelay(platform, shopName, shopId, displayId)
 
             try {
                 val launched = launchTargetOnDisplay(
@@ -382,7 +398,7 @@ object VirtualDisplayCollector {
                         val preSwipeCnt = OfficialAppCompanionStore.findMatchingShop(platform, shopName)?.dishes?.size ?: 0
                         PrivilegedShell.runWithBackend(
                             backend,
-                            "input -d $displayId swipe 540 1760 540 760 320",
+                            "input -d $displayId swipe 360 1220 360 480 300",
                             timeoutMs = 4500L
                         )
                         delay(1100L)
@@ -414,7 +430,7 @@ object VirtualDisplayCollector {
                     }
                 )
             } finally {
-                OfficialAppCompanionStore.clearActiveRelay()
+                OfficialAppCompanionStore.clearActiveRelay(platform, relayToken)
                 session.close()
                 // 清理完毕后若目标 App 仍在后台副屏遗留进程，不动主屏焦点
                 if (!isWaimaiHubForegroundOnMain(appCtx, backend)) {
@@ -425,22 +441,29 @@ object VirtualDisplayCollector {
                     )
                 }
             }
+            }
         }
     }
 
     /**
-     * 启动 100% 不可见无头离屏虚拟屏守护进程（ImageReader Surface，零悬浮窗）。
+     * 启动 100% 不可见无头离屏虚拟屏守护进程（轻量 720x1600/280dpi ImageReader Surface，零悬浮窗，独立 PID 文件隔离）。
      */
-    private fun startHeadlessDisplay(context: Context, backend: ShellBackend, maxLifeSec: Int = 24): HeadlessSession? {
+    private fun startHeadlessDisplay(
+        context: Context,
+        backend: ShellBackend,
+        maxLifeSec: Int = 22,
+        tag: String = "vd"
+    ): HeadlessSession? {
         val apkPath = runCatching { context.applicationInfo.sourceDir }.getOrNull().orEmpty()
         if (apkPath.isBlank()) return null
 
         val safeLife = maxLifeSec.coerceIn(3, 45)
-        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 1080 2340 420 $safeLife"
+        val daemonCmd = "CLASSPATH='$apkPath' app_process64 / com.waimaihub.app.privileged.HeadlessDisplayDaemon 720 1600 280 $safeLife"
+        val sessionKey = "${tag.filter { it.isLetterOrDigit() || it == '_' }}_${sessionSeq.incrementAndGet()}"
 
         return when (backend) {
             ShellBackend.ROOT -> startRootHeadlessProcess(daemonCmd)
-            ShellBackend.WIRELESS_ADB, ShellBackend.SHIZUKU -> startShellDetachedHeadless(backend, daemonCmd)
+            ShellBackend.WIRELESS_ADB, ShellBackend.SHIZUKU -> startShellDetachedHeadless(backend, daemonCmd, sessionKey)
         }
     }
 
@@ -485,9 +508,13 @@ object VirtualDisplayCollector {
         }.getOrNull()
     }
 
-    private fun startShellDetachedHeadless(backend: ShellBackend, daemonCmd: String): HeadlessSession? {
-        val logFile = "/data/local/tmp/waimaihub_vd.log"
-        val pidFile = "/data/local/tmp/waimaihub_vd.pid"
+    private fun startShellDetachedHeadless(
+        backend: ShellBackend,
+        daemonCmd: String,
+        sessionKey: String
+    ): HeadlessSession? {
+        val logFile = "/data/local/tmp/waimaihub_vd_$sessionKey.log"
+        val pidFile = "/data/local/tmp/waimaihub_vd_$sessionKey.pid"
         val launchCmd = "rm -f $logFile $pidFile; ( $daemonCmd >$logFile 2>&1 & echo \$! >$pidFile ); sleep 1; cat $logFile"
         val res = PrivilegedShell.runWithBackend(backend, launchCmd, timeoutMs = 5000L)
         var foundId = VD_ID_RE.find(res.output)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
@@ -520,7 +547,7 @@ object VirtualDisplayCollector {
     private fun isWaimaiHubForegroundOnMain(context: Context, backend: ShellBackend): Boolean {
         val out = PrivilegedShell.runWithBackend(
             backend,
-            "dumpsys activity activities | grep -m 3 'topResumedActivity\\|mResumedActivity'",
+            "dumpsys activity activities | grep -E -m 6 'topResumedActivity|mResumedActivity|ResumedActivity'",
             timeoutMs = 2500L
         ).output
         if (out.isBlank()) return true
@@ -530,20 +557,7 @@ object VirtualDisplayCollector {
     private fun ensureCompanionEnabled(context: Context, backend: ShellBackend) {
         if (WaimaiCompanionService.isServiceEnabled(context)) return
         val comp = WaimaiCompanionService.componentName(context)
-        val cmd = """
-            cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
-            if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
-              next="$comp"
-            else
-              case ":${'$'}cur:" in
-                *":$comp:"*) next="${'$'}cur" ;;
-                *) next="${'$'}cur:$comp" ;;
-              esac
-            fi
-            settings put secure enabled_accessibility_services "${'$'}next"
-            settings put secure accessibility_enabled 1
-        """.trimIndent()
-        PrivilegedShell.runWithBackend(backend, cmd, timeoutMs = 5000L)
+        PrivilegedShell.enableAccessibilityComponent(backend, comp, timeoutMs = 5000L)
     }
 
     private fun launchTargetOnDisplay(

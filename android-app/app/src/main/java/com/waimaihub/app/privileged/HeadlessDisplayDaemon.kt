@@ -30,9 +30,9 @@ object HeadlessDisplayDaemon {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        val width = args.getOrNull(0)?.toIntOrNull()?.coerceIn(720, 1440) ?: 1080
-        val height = args.getOrNull(1)?.toIntOrNull()?.coerceIn(1280, 3200) ?: 2340
-        val dpi = args.getOrNull(2)?.toIntOrNull()?.coerceIn(240, 600) ?: 420
+        val width = args.getOrNull(0)?.toIntOrNull()?.coerceIn(720, 1440) ?: 720
+        val height = args.getOrNull(1)?.toIntOrNull()?.coerceIn(1280, 3200) ?: 1600
+        val dpi = args.getOrNull(2)?.toIntOrNull()?.coerceIn(220, 600) ?: 280
         val maxLifeSec = args.getOrNull(3)?.toLongOrNull()?.coerceIn(2L, 45L) ?: 20L
 
         // 硬性看门狗守护线程：无论 Binder 线程是否残留，超时必强制释放退出，绝不卡死任何 ROM 的电源/显示管理

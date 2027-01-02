@@ -13,7 +13,9 @@ import java.net.InetAddress
 import java.security.PrivateKey
 import java.security.cert.Certificate
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -155,12 +157,17 @@ object WirelessAdbManager {
         }
     }
 
+    private val streamWatchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "adb-stream-watchdog").apply { isDaemon = true }
+    }
+
     fun tryAutoConnectBlocking(context: Context, timeoutMs: Long = 6000L): Boolean {
         val appCtx = context.applicationContext
+        if (!hasSavedIdentity(appCtx)) return false
         val mgr = runCatching { getOrCreateManager(appCtx) }.getOrNull() ?: return false
         if (runCatching { mgr.isConnected }.getOrDefault(false)) return true
 
-        // 1. 优先 Android 11+ mDNS TLS 无线调试自动发现
+        // 仅使用已配对本地密钥走 Android 11+ mDNS TLS 无线调试连接（彻底移除无鉴权 5555 TCP 兜底）
         val tlsOk = runCatching {
             mgr.autoConnect(appCtx, timeoutMs)
         }.getOrDefault(false)
@@ -168,36 +175,18 @@ object WirelessAdbManager {
             lastEndpoint = "127.0.0.1 (TLS)"
             return true
         }
-
-        // 2. 兜底尝试传统本机 TCP 5555（Root 开机自启或 adb tcpip 5555 场景）
-        val tcpOk = runCatching {
-            mgr.connect("127.0.0.1", 5555)
-        }.getOrDefault(false)
-        if (tcpOk && runCatching { mgr.isConnected }.getOrDefault(false)) {
-            lastEndpoint = "127.0.0.1:5555"
-            return true
-        }
         return false
+    }
+
+    fun runPostConnectBootstrap(context: Context) {
+        postConnectBootstrap(context.applicationContext)
     }
 
     private fun postConnectBootstrap(context: Context) {
         BootRecoveryReceiver.ensureSelfWriteSecureSettings(context, ShellBackend.WIRELESS_ADB)
         if (!WaimaiCompanionService.isServiceEnabled(context)) {
             val comp = WaimaiCompanionService.componentName(context)
-            val cmd = """
-                cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
-                if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
-                  next="$comp"
-                else
-                  case ":${'$'}cur:" in
-                    *":$comp:"*) next="${'$'}cur" ;;
-                    *) next="${'$'}cur:$comp" ;;
-                  esac
-                fi
-                settings put secure enabled_accessibility_services "${'$'}next"
-                settings put secure accessibility_enabled 1
-            """.trimIndent()
-            execShell(cmd, timeoutMs = 5000L)
+            PrivilegedShell.enableAccessibilityComponent(ShellBackend.WIRELESS_ADB, comp, timeoutMs = 5000L)
         }
     }
 
@@ -210,15 +199,28 @@ object WirelessAdbManager {
             val wrapped = "$command; echo __WM_RC__=\$?"
             val stream = mgr.openStream("shell:$wrapped")
             val buf = ByteArrayOutputStream()
-            val deadline = System.currentTimeMillis() + timeoutMs
-            stream.use { st ->
-                val input = st.openInputStream()
-                val tmp = ByteArray(2048)
-                while (System.currentTimeMillis() < deadline) {
-                    val n = runCatching { input.read(tmp) }.getOrDefault(-1)
-                    if (n <= 0) break
-                    buf.write(tmp, 0, n)
+            val timedOut = AtomicBoolean(false)
+            val killer = streamWatchdog.schedule({
+                timedOut.set(true)
+                runCatching { stream.close() }
+            }, timeoutMs.coerceAtLeast(500L), TimeUnit.MILLISECONDS)
+            try {
+                stream.use { st ->
+                    val input = st.openInputStream()
+                    val tmp = ByteArray(2048)
+                    while (!timedOut.get()) {
+                        val n = runCatching { input.read(tmp) }.getOrDefault(-1)
+                        if (n <= 0) break
+                        if (buf.size() < 512_000) {
+                            buf.write(tmp, 0, n)
+                        }
+                    }
                 }
+            } finally {
+                killer.cancel(false)
+            }
+            if (timedOut.get()) {
+                return ShellResult(-1, "wireless adb command timeout")
             }
             val raw = buf.toString("UTF-8").trim()
             val markerIdx = raw.lastIndexOf("__WM_RC__=")

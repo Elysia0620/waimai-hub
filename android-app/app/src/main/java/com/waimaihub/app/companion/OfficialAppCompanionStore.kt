@@ -22,6 +22,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 @Serializable
 data class CompanionShopSnapshot(
@@ -44,6 +45,7 @@ data class ActiveRelayTarget(
     val shopName: String,
     val shopId: String? = null,
     val displayId: Int = -1,
+    val token: Long = 0L,
     val startedAt: Long = System.currentTimeMillis()
 )
 
@@ -69,6 +71,10 @@ object OfficialAppCompanionStore {
 
     private val _activeRelay = MutableStateFlow<ActiveRelayTarget?>(null)
     val activeRelay: StateFlow<ActiveRelayTarget?> = _activeRelay.asStateFlow()
+    private val relayTokenSeq = AtomicLong(1L)
+    private val activeRelays = ConcurrentHashMap<String, ActiveRelayTarget>()
+    // 采集刚结束后的 3.5 秒同店收尾窗口（供延迟几百毫秒到达的分页异步包归位；一旦该平台开启新店则立即清除，绝不跨店串菜）
+    private val graceRelays = ConcurrentHashMap<String, Pair<ActiveRelayTarget, Long>>()
 
     private val activeSearchKeywords = ConcurrentHashMap<String, String>()
     private val latestSearchBatches = ConcurrentHashMap<String, CapturedSearchBatch>()
@@ -102,23 +108,48 @@ object OfficialAppCompanionStore {
 
     private val activeSearchDisplayIds = ConcurrentHashMap<String, Int>()
 
-    fun setActiveRelay(platform: String, shopName: String, shopId: String? = null, displayId: Int = -1) {
+    fun setActiveRelay(platform: String, shopName: String, shopId: String? = null, displayId: Int = -1): Long {
         if (shopName.isBlank()) {
-            _activeRelay.value = null
-            return
+            activeRelays.remove(platform)
+            graceRelays.remove(platform)
+            _activeRelay.value = activeRelays.values.maxByOrNull { it.startedAt }
+            return 0L
         }
-        _activeRelay.value = ActiveRelayTarget(platform = platform, shopName = shopName.trim(), shopId = shopId, displayId = displayId)
+        val tok = relayTokenSeq.incrementAndGet()
+        val target = ActiveRelayTarget(
+            platform = platform,
+            shopName = shopName.trim(),
+            shopId = shopId,
+            displayId = displayId,
+            token = tok
+        )
+        graceRelays.remove(platform)
+        activeRelays[platform] = target
+        _activeRelay.value = target
+        return tok
     }
 
     fun consumeRelayIfExpired() {
-        val cur = _activeRelay.value ?: return
-        if (System.currentTimeMillis() - cur.startedAt > RELAY_TTL_MS) {
-            _activeRelay.value = null
-        }
+        val now = System.currentTimeMillis()
+        activeRelays.entries.removeIf { now - it.value.startedAt > RELAY_TTL_MS }
+        graceRelays.entries.removeIf { now > it.value.second }
+        _activeRelay.value = activeRelays.values.maxByOrNull { it.startedAt }
     }
 
-    fun clearActiveRelay() {
-        _activeRelay.value = null
+    fun clearActiveRelay(platform: String? = null, token: Long = 0L) {
+        val now = System.currentTimeMillis()
+        if (platform == null) {
+            activeRelays.clear()
+            graceRelays.clear()
+            _activeRelay.value = null
+            return
+        }
+        val current = activeRelays[platform]
+        if (current != null && (token == 0L || current.token == token)) {
+            activeRelays.remove(platform, current)
+            graceRelays[platform] = current to (now + 3500L)
+        }
+        _activeRelay.value = activeRelays.values.maxByOrNull { it.startedAt }
     }
 
     fun setActiveSearch(platform: String, keyword: String, displayId: Int = -1) {
@@ -142,8 +173,8 @@ object OfficialAppCompanionStore {
     /** 当前平台正在采集的后台虚拟屏 displayId（>0 时无障碍只准读这块屏，严禁串读主屏或其他虚拟屏窗口） */
     fun getActiveVdDisplayId(platform: String): Int? {
         val now = System.currentTimeMillis()
-        val relay = _activeRelay.value?.takeIf {
-            it.platform == platform && it.displayId > 0 && now - it.startedAt <= RELAY_TTL_MS
+        val relay = activeRelays[platform]?.takeIf {
+            it.displayId > 0 && now - it.startedAt <= RELAY_TTL_MS
         }
         return relay?.displayId ?: activeSearchDisplayIds[platform]?.takeIf { it > 0 }
     }
@@ -197,22 +228,40 @@ object OfficialAppCompanionStore {
         fullReductions: List<FullReductionRule>,
         coupons: List<CouponCandidate>,
         observedDishes: List<PlatformDish>,
-        isFullMenuSample: Boolean = false
+        isFullMenuSample: Boolean = false,
+        fromNetworkHook: Boolean = false
     ) {
         if (observedDishes.isEmpty() && detectedShopName.isNullOrBlank()) return
         val now = System.currentTimeMillis()
         consumeRelayIfExpired()
 
-        // 若页面滚动中顶栏店名暂时折叠，优先回落到当前正在接力的同平台店名或 3 分钟内同平台最近一次浏览的店名
-        val relay = _activeRelay.value?.takeIf { it.platform == platform && now - it.startedAt <= RELAY_TTL_MS }
+        val relay = activeRelays[platform]?.takeIf { now - it.startedAt <= RELAY_TTL_MS }
+        val grace = graceRelays[platform]?.takeIf { now <= it.second }?.first
+        val maxFallbackAgeMs = if (fromNetworkHook) 18_000L else 90_000L
         val recentSamePlatform = storeMap.values
-            .filter { it.platform == platform && now - it.updatedAt <= 3 * 60 * 1000L }
+            .filter { it.platform == platform && now - it.updatedAt <= maxFallbackAgeMs }
             .maxByOrNull { it.updatedAt }
 
+        val cleanDetected = detectedShopName?.trim()?.takeIf { it.isNotBlank() }
         val resolvedName = when {
-            // 接力采集（虚拟屏进店）期间，目标门店名由任务发起方指定，优先于无障碍从页面顶栏猜出的标题（顶栏可能误抓「联系商家」按钮或折叠态错位文本）
-            relay != null -> relay.shopName
-            !detectedShopName.isNullOrBlank() -> detectedShopName.trim()
+            // 若包体本身自带明确店名且与旧 grace 店名明显不同（用户已切到新店 B），优先相信包内真实新店名，绝不污染旧店 A
+            cleanDetected != null && relay == null -> cleanDetected
+            relay != null -> {
+                if (cleanDetected != null &&
+                    PlatformParsers.textSimilarity(
+                        PlatformParsers.normalizeShopKey(cleanDetected),
+                        PlatformParsers.normalizeShopKey(relay.shopName)
+                    ) < 0.25 &&
+                    fromNetworkHook
+                ) {
+                    // 后台异步到达了另一家店（如用户主屏正看别的店）的网络包，直接归入其自身店名，不串入当前虚拟屏目标店
+                    cleanDetected
+                } else {
+                    relay.shopName
+                }
+            }
+            grace != null -> grace.shopName
+            cleanDetected != null -> cleanDetected
             recentSamePlatform != null -> recentSamePlatform.shopName
             else -> return
         }
@@ -360,6 +409,8 @@ object OfficialAppCompanionStore {
 
     fun clearAll() {
         storeMap.clear()
+        activeRelays.clear()
+        graceRelays.clear()
         _activeRelay.value = null
         publish()
         runCatching { storageFile?.delete() }

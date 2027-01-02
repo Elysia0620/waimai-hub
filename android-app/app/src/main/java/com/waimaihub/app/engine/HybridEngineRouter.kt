@@ -439,9 +439,7 @@ class LocalWebViewEngine(
                         when {
                             usedVd && vdShops.isNotEmpty() -> vdShops to null
                             usedVd && !pool.hasLoginCookie("meituan") ->
-                                emptyList<PlatformShopCandidate>() to "美团虚拟屏暂未截获门店，请确认美团 App 已登录且定位开启（或关闭虚拟屏走 WebView）"
-                            usedVd ->
-                                emptyList<PlatformShopCandidate>() to "美团官方App虚拟屏本轮未截获门店，未自动回落网页请求（可稍后重试）"
+                                emptyList<PlatformShopCandidate>() to "美团虚拟屏暂未截获门店，请确认美团 App 已登录且定位开启（或点上方『美团』登录 WebView 兜底）"
                             else -> searchMeituan(kw)
                         }
                     }
@@ -1956,6 +1954,7 @@ class LocalWebViewEngine(
                                 spuId = picked.spuId,
                                 name = picked.name,
                                 unitPrice = picked.price,
+                                originalPrice = picked.originalPrice,
                                 packageFee = picked.packageFee,
                                 specLabel = picked.specLabel
                             )

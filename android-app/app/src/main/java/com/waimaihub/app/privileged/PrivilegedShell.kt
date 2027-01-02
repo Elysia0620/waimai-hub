@@ -50,16 +50,63 @@ object PrivilegedShell {
             val proc = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+            val outBuf = StringBuilder()
+            val readerThread = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        val tmp = CharArray(2048)
+                        while (true) {
+                            val n = reader.read(tmp)
+                            if (n < 0) break
+                            if (outBuf.length < 512_000) {
+                                outBuf.append(tmp, 0, n)
+                            }
+                        }
+                    }
+                }
+            }, "su-stdout-drain").apply {
+                isDaemon = true
+                start()
+            }
             val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { readerThread.join(250L) }
                 return ShellResult(-1, "root command timeout")
             }
-            val text = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }.trim()
-            ShellResult(proc.exitValue(), text)
+            runCatching { readerThread.join(500L) }
+            ShellResult(proc.exitValue(), outBuf.toString().trim())
         }.getOrElse {
             ShellResult(-1, it.message ?: "su failed")
         }
+    }
+
+    private val a11yEnableLock = Any()
+
+    /**
+     * 统一且串行保护的无障碍伴侣启用指令（收敛三处重复 shell 脚本，防止并发读改写覆盖其他无障碍服务）。
+     */
+    fun enableAccessibilityComponent(
+        backend: ShellBackend,
+        componentName: String,
+        timeoutMs: Long = 5000L
+    ): ShellResult = synchronized(a11yEnableLock) {
+        val safeComp = componentName.trim()
+        if (safeComp.isBlank()) return ShellResult(-1, "blank component")
+        val cmd = """
+            cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
+            if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
+              next="$safeComp"
+            else
+              case ":${'$'}cur:" in
+                *":$safeComp:"*) next="${'$'}cur" ;;
+                *) next="${'$'}cur:$safeComp" ;;
+              esac
+            fi
+            settings put secure enabled_accessibility_services "${'$'}next"
+            settings put secure accessibility_enabled 1
+        """.trimIndent()
+        runWithBackend(backend, cmd, timeoutMs)
     }
 
     fun runWithBackend(

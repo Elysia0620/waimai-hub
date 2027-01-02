@@ -259,7 +259,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                                     urlHint = (originalUrlMethod.invoke(thisObj) as? String).orEmpty()
                                 }
                             }
-                            // 先按 URL 预筛再解压 GZIP：避免美团前台正常浏览时把首页/团购/埋点等无关 GZIP 响应全量同步解压造成卡顿
+                            // 先按 URL 预筛再移交后台线程解压 GZIP：杜绝在美团 UI/网络线程同步解压 4MB 字节流造成卡顿
                             if (urlHint.isNotBlank()) {
                                 val u = urlHint.lowercase()
                                 val relevant = u.contains("poi/food") ||
@@ -268,8 +268,10 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                                     u.contains("waimai") ||
                                     u.contains("takeout")
                                 if (!relevant) return
+                            } else if (bytes.size > 1_500_000) {
+                                // 无 URL 提示的超大二进制响应跳过盲解压，避免宿主内存与 CPU 抖动
+                                return
                             }
-                            // 同一 Response 对象被 result()/rawData() 连续调用时，3 秒内只解压一次
                             if (thisObj != null) {
                                 val objId = System.identityHashCode(thisObj)
                                 val now = System.currentTimeMillis()
@@ -279,8 +281,11 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                                     recentNvObjIds.entries.removeIf { now - it.value > 10_000L }
                                 }
                             }
-                            val text = extractJsonFromBytes(bytes) ?: return
-                            inspectAndForward(platform, text, urlHint)
+                            val snapshotBytes = bytes.copyOf()
+                            enqueueAsyncInspect {
+                                val text = extractJsonFromBytes(snapshotBytes) ?: return@enqueueAsyncInspect
+                                inspectAndForwardAsync(platform, text, urlHint)
+                            }
                         }
                     }
                     XposedBridge.hookAllMethods(nvResp, "result", nvHook)
@@ -422,15 +427,6 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                         val invokeJs = "(function(){try{var fn=window[$cbLit];if(typeof fn==='function'){fn($respLit);}}catch(e){}})()"
                         param.result = null
                         view.post { evalJsUniversal(evalTarget, invokeJs, null) }
-
-                        val diag = JSONObject().apply {
-                            put("bridge", clsName.substringAfterLast('.'))
-                            put("cb", rawCb)
-                            put("area", geo.area("-"))
-                            put("lat", geo.lat)
-                            put("lng", geo.lng)
-                        }.toString()
-                        inspectAndForward("jd", diag, "__DIAG__:ROUTER")
                     }
                 }
                 XposedBridge.hookAllMethods(cls, "callRouterModuleWithParams", hook)
@@ -784,8 +780,7 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 }
                 var sendCap=function(u,b){
                   try{
-                    var isDiag=String(u||'').indexOf('__DIAG__')===0;
-                    if(!b||(!isDiag&&b.length<80))return;
+                    if(!b||b.length<80)return;
                     var t=b.trim();
                     if(!(t[0]==='{'||t[0]==='['||/^[a-zA-Z0-9_${'$'}]+\s*\(\s*[\{\[]/.test(t)))return;
                     var pkt=String(u||'')+'\n__WM_SEP__\n'+t.slice(0,3000000);
@@ -829,9 +824,6 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                       };
                       cleanSt(window.localStorage,'L:');
                       cleanSt(window.sessionStorage,'S:');
-                      if(hadBjCk||clearedLs.length){
-                        sendCap('__DIAG__:CLEAN',JSON.stringify({hadBjCk:hadBjCk,cleared:clearedLs.slice(0,12)}));
-                      }
                     }catch(e){}
                     var origStr=JSON.stringify;
                     var wmGeoAes='$wmGeoAes';
@@ -918,30 +910,16 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 };
                 if(!window.__WM_XP_NET__){
                   Object.defineProperty(window,'__WM_XP_NET__',{value:true,enumerable:false,configurable:true});
-                    var bodyPreview=function(b){
-                      try{
-                        if(!b)return '';
-                        if(typeof b==='string')return b.slice(0,380);
-                        if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams)return b.toString().slice(0,380);
-                      }catch(e){}
-                      return '';
-                    };
                     if(window.fetch){
                       var of=window.fetch;
                       window.fetch=function(input,init){
                         var ru=typeof input==='string'?input:(input&&input.url)||'';
                         var bRaw=init&&init.body;
                         var u=enrich(ru,bRaw);
-                        if(/search_lbsChannelSearch/i.test(u)){
-                          sendCap('__DIAG__:'+u,JSON.stringify({via:'fetch',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(bRaw)}));
-                        }
                         return of.apply(this,arguments).then(function(res){
-                          if(matchUrl(u)||/search_lbsChannelSearch/i.test(u)){
+                          if(matchUrl(u)){
                             res.clone().text().then(function(txt){
-                              if(/search_lbsChannelSearch/i.test(u)){
-                                sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'fetch',st:res.status,len:(txt||'').length,head:(txt||'').slice(0,280)}));
-                              }
-                              if(matchUrl(u))sendCap(u,txt);
+                              sendCap(u,txt);
                             }).catch(function(){});
                           }
                           return res;
@@ -954,23 +932,9 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                       X.prototype.open=function(m,u){this.__wmxu=u;return oo.apply(this,arguments);};
                       X.prototype.send=function(body){
                         var u=enrich(this.__wmxu,body);
-                        if(/search_lbsChannelSearch/i.test(u)){
-                          sendCap('__DIAG__:'+u,JSON.stringify({via:'xhr',geoOn:${if (enableGeoSync) "true" else "false"},lat:$wmLat,lng:$wmLng,req:bodyPreview(body)}));
-                        }
                         this.addEventListener('load',function(){
                           try{
-                            var rt=this.responseText||'';
-                            if(/search_lbsChannelSearch/i.test(u)){
-                              sendCap('__DIAG__:RESP:'+u,JSON.stringify({via:'xhr',st:this.status,len:rt.length,area:'$wmAreaDash',req:bodyPreview(body).slice(0,220),head:rt.slice(0,220)}));
-                            }
-                            if(matchUrl(u))sendCap(u,rt);
-                          }catch(e){}
-                        });
-                        this.addEventListener('error',function(){
-                          try{
-                            if(/search_lbsChannelSearch/i.test(u)){
-                              sendCap('__DIAG__:ERR:'+u,JSON.stringify({via:'xhr',st:this.status}));
-                            }
+                            if(matchUrl(u))sendCap(u,this.responseText||'');
                           }catch(e){}
                         });
                         return os.apply(this,arguments);
@@ -1034,13 +998,66 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
         }
     }
 
-    private fun inspectAndForward(platform: String, raw: String, urlHint: String = "") {
-        val len = raw.length
-        val isDiag = urlHint.startsWith("__DIAG__:")
-        if ((!isDiag && len < 60) || len > 4_000_000) return
-        val trimmedStart = raw.firstOrNull { !it.isWhitespace() } ?: return
-        if (trimmedStart != '{' && trimmedStart != '[') return
+    private val asyncInspectQueue = java.util.concurrent.LinkedBlockingQueue<Runnable>(96)
 
+    init {
+        Thread({
+            while (true) {
+                try {
+                    asyncInspectQueue.take().run()
+                } catch (_: Throwable) {
+                }
+            }
+        }, "wm-xposed-inspect").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun enqueueAsyncInspect(task: () -> Unit) {
+        if (!asyncInspectQueue.offer(Runnable { task() })) {
+            // 队列满时丢弃最旧一条，保证绝不阻塞宿主线程也不漏最新菜单包
+            asyncInspectQueue.poll()
+            asyncInspectQueue.offer(Runnable { task() })
+        }
+    }
+
+    /**
+     * 调用线程（可能为宿主 UI 主线程）超轻量 O(1)+单次 indexOf 预筛：
+     * 99.9% 非外卖日常浏览 JSON 在微秒级短路直接返回，命中外卖特征才投递后台队列深扫，彻底消除宿主 App 卡顿。
+     */
+    private fun quickMayBeTakeoutJson(platform: String, raw: String, urlHint: String): Boolean {
+        val len = raw.length
+        if (len < 120 || len > 3_500_000) return false
+        var firstChar = ' '
+        val scanLimit = minOf(len, 32)
+        for (i in 0 until scanLimit) {
+            val ch = raw[i]
+            if (!ch.isWhitespace()) {
+                firstChar = ch
+                break
+            }
+        }
+        if (firstChar != '{' && firstChar != '[') return false
+        if (urlHint.isNotBlank()) return true
+        return when (platform) {
+            "meituan" -> raw.contains("spu") || raw.contains("poi_id") || raw.contains("wm_poi")
+            "eleme" -> raw.contains("itemGroups") || raw.contains("restaurant") || raw.contains("storeHead") || raw.contains("shopInfo")
+            "jd" -> raw.contains("prodList") || raw.contains("storeBestCouponVO") || (raw.contains("storeId") && raw.contains("storeName"))
+            else -> false
+        }
+    }
+
+    private fun inspectAndForward(platform: String, raw: String, urlHint: String = "") {
+        if (!quickMayBeTakeoutJson(platform, raw, urlHint)) return
+        enqueueAsyncInspect {
+            inspectAndForwardAsync(platform, raw, urlHint)
+        }
+    }
+
+    private fun inspectAndForwardAsync(platform: String, raw: String, urlHint: String = "") {
+        val len = raw.length
+        if (len < 120 || len > 3_500_000) return
         val kind = classifyPayload(platform, raw, urlHint) ?: return
         val now = System.currentTimeMillis()
         val sig = (len.toLong() shl 32) xor (raw.take(120) + raw.takeLast(120)).hashCode().toLong()
@@ -1148,7 +1165,6 @@ class WaimaiXposedEntry : IXposedHookLoadPackage {
                 else -> null
             }
             "jd" -> when {
-                u.startsWith("__diag__:") || u.contains("address_cmpnt_querycurrentaddress") || u.contains("m_address_cmpnt_completionaddressinfo") -> "diag"
                 u.contains("search_lbschannelsearch") -> "search"
                 u.contains("shop_bpaas_prodlist") || u.contains("getshopmainfloor") || u.contains("shop_bpaas_popup_storecoupon") -> "menu"
                 // 严格限定京东秒送 / 到家门店菜单接口，绝不拦截京东主站网购商品推荐流（防止索尼耳机/手机污染外卖菜单）

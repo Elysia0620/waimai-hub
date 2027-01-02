@@ -83,25 +83,12 @@ object ShizukuShellBridge {
         BootRecoveryReceiver.ensureSelfWriteSecureSettings(context, ShellBackend.SHIZUKU)
         if (!WaimaiCompanionService.isServiceEnabled(context)) {
             val comp = WaimaiCompanionService.componentName(context)
-            val cmd = """
-                cur=${'$'}(settings get secure enabled_accessibility_services 2>/dev/null)
-                if [ "${'$'}cur" = "null" ] || [ -z "${'$'}cur" ]; then
-                  next="$comp"
-                else
-                  case ":${'$'}cur:" in
-                    *":$comp:"*) next="${'$'}cur" ;;
-                    *) next="${'$'}cur:$comp" ;;
-                  esac
-                fi
-                settings put secure enabled_accessibility_services "${'$'}next"
-                settings put secure accessibility_enabled 1
-            """.trimIndent()
-            execShell(cmd, timeoutMs = 5000L)
+            PrivilegedShell.enableAccessibilityComponent(ShellBackend.SHIZUKU, comp, timeoutMs = 5000L)
         }
     }
 
     /**
-     * 通过 Shizuku 13.1.5 内部 newProcess 执行特权 shell 命令（兼容 UID 2000 虚拟屏与 input 注入）。
+     * 通过 Shizuku 13.1.5 内部 newProcess 执行特权 shell 命令（并发排空 stdout/stderr，根治 >64KB 管道死锁）。
      */
     fun execShell(command: String, timeoutMs: Long = 10_000L): ShellResult {
         if (!hasPermission()) return ShellResult(-1, "shizuku permission not granted")
@@ -113,14 +100,44 @@ object ShizukuShellBridge {
                 String::class.java
             ).apply { isAccessible = true }
             val proc = method.invoke(null, arrayOf("sh", "-c", command), null, null) as Process
+            val outBuf = StringBuilder()
+            val errBuf = StringBuilder()
+            val outThread = Thread({
+                runCatching {
+                    proc.inputStream.bufferedReader(Charsets.UTF_8).use { r ->
+                        val tmp = CharArray(2048)
+                        while (true) {
+                            val n = r.read(tmp)
+                            if (n < 0) break
+                            if (outBuf.length < 512_000) outBuf.append(tmp, 0, n)
+                        }
+                    }
+                }
+            }, "shizuku-out-drain").apply { isDaemon = true; start() }
+            val errThread = Thread({
+                runCatching {
+                    proc.errorStream.bufferedReader(Charsets.UTF_8).use { r ->
+                        val tmp = CharArray(1024)
+                        while (true) {
+                            val n = r.read(tmp)
+                            if (n < 0) break
+                            if (errBuf.length < 128_000) errBuf.append(tmp, 0, n)
+                        }
+                    }
+                }
+            }, "shizuku-err-drain").apply { isDaemon = true; start() }
+
             val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!finished) {
                 proc.destroyForcibly()
+                runCatching { outThread.join(200L); errThread.join(200L) }
                 return ShellResult(-1, "shizuku command timeout")
             }
-            val stdout = proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val stderr = proc.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val combined = listOf(stdout, stderr).filter { it.isNotBlank() }.joinToString("\n").trim()
+            runCatching { outThread.join(400L); errThread.join(400L) }
+            val combined = listOf(outBuf.toString(), errBuf.toString())
+                .filter { it.isNotBlank() }
+                .joinToString("\n")
+                .trim()
             ShellResult(proc.exitValue(), combined)
         }.getOrElse { e ->
             Log.w(TAG, "shizuku execShell failed: ${e.message}")

@@ -105,6 +105,7 @@ import com.waimaihub.app.ui.theme.WaimaiHubTheme
 import com.waimaihub.app.webview.OffscreenWebViewPool
 import com.waimaihub.app.xposed.XposedStatusBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -399,6 +400,12 @@ private fun WaimaiHubAppRoot(
         )
     }
 
+    // 搜店与菜单协程会话句柄（切换关键词、快速切店或返回首页时立即取消旧协程，杜绝旧店流式回调串店覆盖）
+    var activeSearchJob by remember { mutableStateOf<Job?>(null) }
+    var searchSessionSeq by remember { mutableStateOf(0L) }
+    var activeMenuJob by remember { mutableStateOf<Job?>(null) }
+    var menuSessionSeq by remember { mutableStateOf(0L) }
+
     // 搜店状态
     var searching by remember { mutableStateOf(false) }
     var searchStages by remember { mutableStateOf<Map<String, PlatformStageStatus>>(emptyMap()) }
@@ -543,34 +550,49 @@ private fun WaimaiHubAppRoot(
 
     fun triggerSearch(rawKw: String, forceRefresh: Boolean = false) {
         val kw = rawKw.trim()
-        if (kw.isBlank() || searching) return
+        if (kw.isBlank()) return
+        if (searching && !forceRefresh && kw.equals(keyword, ignoreCase = true)) return
+        activeSearchJob?.cancel()
+        val mySeq = searchSessionSeq + 1L
+        searchSessionSeq = mySeq
         keyword = kw
         saveHistory(kw)
         searching = true
         searchResp = null
-        scope.launch {
-            runCatching {
-                if (router.preferLocal) {
-                    localEngine.searchShopsStreaming(
-                        keyword = kw,
-                        location = location,
-                        enabledPlatforms = enabledPlatforms,
-                        forceRefresh = forceRefresh
-                    ) { partial, stages ->
-                        searchResp = partial
-                        searchStages = stages
+        activeSearchJob = scope.launch {
+            try {
+                runCatching {
+                    if (router.preferLocal) {
+                        localEngine.searchShopsStreaming(
+                            keyword = kw,
+                            location = location,
+                            enabledPlatforms = enabledPlatforms,
+                            forceRefresh = forceRefresh
+                        ) { partial, stages ->
+                            if (searchSessionSeq == mySeq) {
+                                searchResp = partial
+                                searchStages = stages
+                            }
+                        }
+                    } else {
+                        val eng = router.activeEngine()
+                        val res = eng.searchShops(kw, location)
+                        if (searchSessionSeq == mySeq) {
+                            searchResp = res
+                            searchStages = emptyMap()
+                        }
                     }
-                } else {
-                    val eng = router.activeEngine()
-                    val res = eng.searchShops(kw, location)
-                    searchResp = res
-                    searchStages = emptyMap()
+                }.onFailure { e ->
+                    if (e !is kotlinx.coroutines.CancellationException && searchSessionSeq == mySeq) {
+                        Toast.makeText(activity, "搜店异常：${e.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }.onFailure { e ->
-                Toast.makeText(activity, "搜店异常：${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                if (searchSessionSeq == mySeq) {
+                    authStates = localEngine.getPlatformAuthStates()
+                    searching = false
+                }
             }
-            authStates = localEngine.getPlatformAuthStates()
-            searching = false
         }
     }
 
@@ -580,6 +602,9 @@ private fun WaimaiHubAppRoot(
         targetPlatforms: Set<String>? = null,
         reuseRecentSince: Long = 0L
     ) {
+        activeMenuJob?.cancel()
+        val mySeq = menuSessionSeq + 1L
+        menuSessionSeq = mySeq
         val switchingShop = selectedShop?.groupId != shop.groupId
         selectedShop = shop
         localEngine.registerShopCandidates(shop)
@@ -588,46 +613,57 @@ private fun WaimaiHubAppRoot(
             menuItems = emptyList()
             menuNotes = emptyList()
             menuStages = emptyMap()
+            incompleteMeituanTags = emptyMap()
             quoteResp = null
         }
         loadingMenu = true
         aiRefining = false
         val shopIds = shop.platforms.mapValues { it.value.shopId }
-        scope.launch {
-            runCatching {
-                if (router.preferLocal) {
-                    localEngine.fetchMenu(
-                        shopIds = shopIds,
-                        location = location,
-                        forceRefresh = forceRefresh,
-                        targetPlatforms = targetPlatforms,
-                        reuseRecentSince = reuseRecentSince
-                    ) { partialMenu, stages, isFinal ->
-                        val prev = menuItems
-                        menuItems = partialMenu.items
-                        menuNotes = partialMenu.notes
-                        menuStages = stages
-                        if (prev.isNotEmpty() && cartQty.isNotEmpty()) {
-                            cartQty = remapCartQty(prev, partialMenu.items, cartQty)
+        activeMenuJob = scope.launch {
+            try {
+                runCatching {
+                    if (router.preferLocal) {
+                        localEngine.fetchMenu(
+                            shopIds = shopIds,
+                            location = location,
+                            forceRefresh = forceRefresh,
+                            targetPlatforms = targetPlatforms,
+                            reuseRecentSince = reuseRecentSince
+                        ) { partialMenu, stages, isFinal ->
+                            if (menuSessionSeq != mySeq || selectedShop?.groupId != shop.groupId) return@fetchMenu
+                            val prev = menuItems
+                            menuItems = partialMenu.items
+                            menuNotes = partialMenu.notes
+                            menuStages = stages
+                            if (prev.isNotEmpty() && cartQty.isNotEmpty()) {
+                                cartQty = remapCartQty(prev, partialMenu.items, cartQty)
+                            }
+                            aiRefining = !isFinal && partialMenu.notes.any { it.contains("DeepSeek 正在后台精排") }
+                            if (partialMenu.items.isNotEmpty() && !isFinal) {
+                                loadingMenu = false
+                            }
                         }
-                        aiRefining = !isFinal && partialMenu.notes.any { it.contains("DeepSeek 正在后台精排") }
-                        if (partialMenu.items.isNotEmpty() && !isFinal) {
-                            loadingMenu = false
+                    } else {
+                        val res = router.activeEngine().fetchMenu(shopIds, location)
+                        if (menuSessionSeq == mySeq && selectedShop?.groupId == shop.groupId) {
+                            menuItems = res.items
+                            menuNotes = res.notes
+                            menuStages = emptyMap()
                         }
                     }
-                } else {
-                    val res = router.activeEngine().fetchMenu(shopIds, location)
-                    menuItems = res.items
-                    menuNotes = res.notes
-                    menuStages = emptyMap()
+                }.onFailure { e ->
+                    if (e !is kotlinx.coroutines.CancellationException && menuSessionSeq == mySeq) {
+                        Toast.makeText(activity, "加载菜单异常：${e.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }.onFailure { e ->
-                Toast.makeText(activity, "加载菜单异常：${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                if (menuSessionSeq == mySeq) {
+                    authStates = localEngine.getPlatformAuthStates()
+                    incompleteMeituanTags = shop.platforms["meituan"]?.shopId?.let { localEngine.getIncompleteMeituanTags(it) }.orEmpty()
+                    loadingMenu = false
+                    aiRefining = false
+                }
             }
-            authStates = localEngine.getPlatformAuthStates()
-            incompleteMeituanTags = shop.platforms["meituan"]?.shopId?.let { localEngine.getIncompleteMeituanTags(it) }.orEmpty()
-            loadingMenu = false
-            aiRefining = false
         }
     }
 
@@ -781,10 +817,15 @@ private fun WaimaiHubAppRoot(
             quoteResp != null -> quoteResp = null
             activeWebViewPlatform != null -> closePlatformOverlay()
             selectedShop != null -> {
+                activeMenuJob?.cancel()
+                menuSessionSeq += 1L
+                loadingMenu = false
+                aiRefining = false
                 selectedShop = null
                 cartQty = emptyMap()
                 menuItems = emptyList()
                 menuStages = emptyMap()
+                incompleteMeituanTags = emptyMap()
             }
         }
     }
@@ -867,6 +908,10 @@ private fun WaimaiHubAppRoot(
                     incompleteMeituanTags = incompleteMeituanTags,
                     loadingCategoryName = loadingCategoryName,
                     onBack = {
+                        activeMenuJob?.cancel()
+                        menuSessionSeq += 1L
+                        loadingMenu = false
+                        aiRefining = false
                         selectedShop = null
                         cartQty = emptyMap()
                         menuItems = emptyList()
@@ -963,6 +1008,7 @@ private fun WaimaiHubAppRoot(
                                             spuId = d.spuId,
                                             name = d.name,
                                             unitPrice = d.price,
+                                            originalPrice = d.originalPrice,
                                             packageFee = d.packageFee,
                                             specLabel = d.specLabel
                                         )
@@ -1013,7 +1059,17 @@ private fun WaimaiHubAppRoot(
                             displayName = u.displayName,
                             quantity = q,
                             specLabel = u.specLabel,
-                            platformSkus = emptyMap()
+                            platformSkus = u.platformDishes.mapValues { (_, d) ->
+                                CartPlatformSku(
+                                    skuId = d.skuId,
+                                    spuId = d.spuId,
+                                    name = d.name,
+                                    unitPrice = d.price,
+                                    originalPrice = d.originalPrice,
+                                    packageFee = d.packageFee,
+                                    specLabel = d.specLabel
+                                )
+                            }
                         )
                     }
                     val platCand = curShopForQuote.platforms[res.platform]
